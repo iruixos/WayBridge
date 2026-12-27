@@ -179,7 +179,7 @@ final class SignReconciliationService {
                   neighbour.getZ())
               == null
           || !(neighbour.getState() instanceof Sign)) continue;
-      if (WayBridge.attachedTo(neighbour, support)) queue(neighbour, reason);
+      if (SignSupports.attachedTo(neighbour, support)) queue(neighbour, reason);
     }
   }
 

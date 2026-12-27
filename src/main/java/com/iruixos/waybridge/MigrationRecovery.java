@@ -121,7 +121,7 @@ final class MigrationRecovery {
       throw new IOException("Original sign block missing or replaced at " + expected.position());
     if (!undo
         && (expected.kind().equals("TARGET") && WayBridge.netherRoof(loc.getWorld(), expected.y())
-            || plugin.unsafeRegistrationSupport(loc.getBlock()) != null)) {
+            || SignSupports.inspect(loc.getBlock()).hazard() != null)) {
       throw new IOException("Unsafe migration position at " + expected.position());
     }
     if (!undo && expected.kind().equals("WARP")) {

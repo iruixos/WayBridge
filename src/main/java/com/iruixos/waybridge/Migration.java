@@ -827,7 +827,7 @@ final class Migration {
       boolean target = WayBridge.targetHeader(header);
       if (target && record != null && !matchesLegacyTargetPosition(sign, record)) continue;
       if ((target && WayBridge.netherRoof(block.getWorld(), block.getY()))
-          || plugin.unsafeRegistrationSupport(block) != null) {
+          || SignSupports.inspect(block).hazard() != null) {
         failures++;
         continue;
       }
@@ -1102,7 +1102,7 @@ final class Migration {
           String header = PLAIN.serialize(sign.getSide(Side.FRONT).line(0)).trim();
           if (!c.lines().equals(MigrationJournal.lines(sign))
               || !c.blockData().equals(sign.getBlockData().getAsString())
-              || plugin.unsafeRegistrationSupport(loc.getBlock()) != null
+              || SignSupports.inspect(loc.getBlock()).hazard() != null
               || !WayBridge.validName(c.name(), nameLimit())
               || !WayBridge.matchesHeader(header, c.kind())
               || !PLAIN

@@ -79,6 +79,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
   private long chunkLookups, signRefreshes, physicsLookups, skippedSignUpdates;
   private long lastQueueWarning;
   private Store store;
+  private SignSupports supports;
   private Migration migration;
   private Repair repair;
   private SignReconciliationService reconciliation;
@@ -134,6 +135,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
       getServer().getPluginManager().disablePlugin(this);
       return;
     }
+    supports = new SignSupports(store);
     initializeDiagnosticLogging();
     refreshWorker = Bukkit.getScheduler().runTaskTimer(this, this::processRefreshQueue, 1L, 1L);
     diagnosticWorker = Bukkit.getScheduler().runTaskTimer(this, this::logPerformance, 1200L, 1200L);
@@ -258,7 +260,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
   public boolean isRegisteredSignOrSupport(Block block) {
     if (block == null) return false;
     if (!Bukkit.isPrimaryThread() || store == null) return true;
-    return at(block) != null || supportsRegisteredSign(block);
+    return at(block) != null || supports.protectedSupport(block);
   }
 
   /** Area placement query retaining the one-block safety margin around each sign. */
@@ -460,8 +462,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
   }
 
   static boolean signMaterial(Material material) {
-    String name = material.name();
-    return name.endsWith("_SIGN") || name.endsWith("_HANGING_SIGN");
+    return material.name().endsWith("_SIGN");
   }
 
   void write(Store.Entry e) {
@@ -656,7 +657,8 @@ public final class WayBridge extends JavaPlugin implements Listener {
                 // Reject temporary or explosive supports before storing any registration.
                 // Bed-use and TNT ignition can remove an attached sign without firing a
                 // player sign-break event, leaving a stale database entry behind.
-                String unsafeSupport = unsafeRegistrationSupport(b);
+                var attachment = SignSupports.inspect(b);
+                String unsafeSupport = attachment.hazard();
                 if (unsafeSupport != null) {
                   rejectWarp(
                       b,
@@ -705,8 +707,10 @@ public final class WayBridge extends JavaPlugin implements Listener {
                 effect(b.getLocation(), target ? "target-created" : "link-created");
                 if (warp) effect(t.location(), "linked-target");
                 registrationMessage(p, e, true);
-                Block support = signSupport(b);
-                if (support != null && loaded(support) && support.getType().hasGravity()) {
+                Block support = attachment.block();
+                if (support != null
+                    && SignSupports.loaded(support)
+                    && support.getType().hasGravity()) {
                   p.sendMessage(
                       "§e[WayBridge] Warning: This sign is attached to a gravity-affected block ("
                           + support.getType().name().toLowerCase(Locale.ROOT).replace('_', ' ')
@@ -719,135 +723,6 @@ public final class WayBridge extends JavaPlugin implements Listener {
                 p.sendMessage("§cRegistration failed; check server logs.");
               }
             });
-  }
-
-  // A sign's attachment must remain intact beyond player-triggered block breaks.
-  // Single-use straw beds disappear after use, and TNT can ignite/explode without
-  // a sign-break event. Refuse those supports at registration for either sign kind.
-  private Block signSupport(Block signBlock) {
-    var data = signBlock.getBlockData();
-    String type = signBlock.getType().name();
-    if (data instanceof org.bukkit.block.data.type.WallHangingSign hanging) {
-      for (var face : horizontalFaces(hanging.getFacing())) {
-        Block support = signBlock.getRelative(face);
-        if (support.getWorld().isChunkLoaded(support.getX() >> 4, support.getZ() >> 4)
-            && attachedTo(signBlock, support)) return support;
-      }
-      return null;
-    }
-    if (type.contains("WALL_") && data instanceof org.bukkit.block.data.Directional directional)
-      return signBlock.getRelative(directional.getFacing().getOppositeFace());
-    if (type.contains("HANGING_SIGN") && !type.contains("WALL_"))
-      return signBlock.getRelative(org.bukkit.block.BlockFace.UP);
-    if (type.endsWith("_SIGN") && !type.contains("WALL_") && !type.contains("HANGING_"))
-      return signBlock.getRelative(org.bukkit.block.BlockFace.DOWN);
-    return null;
-  }
-
-  private static boolean loaded(Block block) {
-    return block.getWorld().isChunkLoaded(block.getX() >> 4, block.getZ() >> 4);
-  }
-
-  String unsafeRegistrationSupport(Block signBlock) {
-    if (signBlock.getBlockData() instanceof org.bukkit.block.data.type.WallHangingSign hanging) {
-      for (var face : horizontalFaces(hanging.getFacing())) {
-        Block support = signBlock.getRelative(face);
-        if (!loaded(support)) return "an unavailable support";
-        if (attachedTo(signBlock, support) && support.getType() == Material.TNT) return "TNT";
-      }
-    }
-    Block support = signSupport(signBlock);
-    if (support == null || !loaded(support) || support.getType().isAir())
-      return "a missing support";
-    return switch (support.getType().name()) {
-      case "TNT" -> "TNT";
-      case "STRAW_BED" -> "straw beds";
-      default -> null;
-    };
-  }
-
-  // A player can break an adjacent supporting block without directly breaking a sign.
-  // Protect the support regardless of sign ownership: remove the sign directly
-  // first so the existing ownership checks and deregistration path always run.
-  // Check direct physical attachments first. Beds are two-block structures: removing
-  // either half destroys the entire bed, including signs attached to the other half.
-  // The floor beneath either half can also cause the bed to pop off when removed.
-  private boolean supportsRegisteredSign(Block support) {
-    if (!store.maySupportSign(
-        support.getWorld().getUID(), support.getX(), support.getY(), support.getZ())) return false;
-    if (!loaded(support) || directlySupportsRegisteredSign(support)) return true;
-    if (support.getBlockData() instanceof org.bukkit.block.data.type.Bed)
-      return bedHasRegisteredSign(support);
-    Block above = support.getRelative(org.bukkit.block.BlockFace.UP);
-    if (above.getBlockData() instanceof org.bukkit.block.data.type.Bed)
-      return bedHasRegisteredSign(above);
-    return false;
-  }
-
-  private boolean directlySupportsRegisteredSign(Block support) {
-    for (org.bukkit.block.BlockFace face :
-        new org.bukkit.block.BlockFace[] {
-          org.bukkit.block.BlockFace.UP, org.bukkit.block.BlockFace.DOWN,
-          org.bukkit.block.BlockFace.NORTH, org.bukkit.block.BlockFace.SOUTH,
-          org.bukkit.block.BlockFace.EAST, org.bukkit.block.BlockFace.WEST
-        }) {
-      if (store.cachedAt(
-              support.getWorld().getUID(),
-              support.getX() + face.getModX(),
-              support.getY() + face.getModY(),
-              support.getZ() + face.getModZ())
-          == null) continue;
-      Block neighbor = support.getRelative(face);
-      if (!neighbor.getWorld().isChunkLoaded(neighbor.getX() >> 4, neighbor.getZ() >> 4))
-        return true;
-      if (!signMaterial(neighbor.getType()) || !attachedTo(neighbor, support)) continue;
-      // Fail closed on a failed SQLite lookup, like the public sign-protection API.
-      return true;
-    }
-    return false;
-  }
-
-  private boolean bedHasRegisteredSign(Block half) {
-    if (!(half.getBlockData() instanceof org.bukkit.block.data.type.Bed bed)) return false;
-    if (directlySupportsRegisteredSign(half)) return true;
-    org.bukkit.block.BlockFace towardOther =
-        bed.getPart() == org.bukkit.block.data.type.Bed.Part.FOOT
-            ? bed.getFacing()
-            : bed.getFacing().getOppositeFace();
-    Block other = half.getRelative(towardOther);
-    if (!loaded(other)) return directlySupportsRegisteredSign(other);
-    // Only associate the two halves of the same intact bed, never a neighbouring bed.
-    if (!(other.getBlockData() instanceof org.bukkit.block.data.type.Bed otherBed)
-        || otherBed.getPart() == bed.getPart()
-        || otherBed.getFacing() != bed.getFacing()
-        || other.getType() != half.getType()) return false;
-    return directlySupportsRegisteredSign(other);
-  }
-
-  static List<org.bukkit.block.BlockFace> horizontalFaces(org.bukkit.block.BlockFace facing) {
-    return facing.getModX() == 0
-        ? List.of(org.bukkit.block.BlockFace.EAST, org.bukkit.block.BlockFace.WEST)
-        : List.of(org.bukkit.block.BlockFace.NORTH, org.bukkit.block.BlockFace.SOUTH);
-  }
-
-  static boolean attachedTo(Block signBlock, Block support) {
-    var data = signBlock.getBlockData();
-    String type = signBlock.getType().name();
-    if (data instanceof org.bukkit.block.data.type.WallHangingSign hanging) {
-      var toward = signBlock.getFace(support);
-      if (toward == null || !horizontalFaces(hanging.getFacing()).contains(toward)) return false;
-      var supporter = support.getBlockData();
-      if (supporter instanceof org.bukkit.block.data.type.WallHangingSign next)
-        return (next.getFacing().getModX() == 0) == (hanging.getFacing().getModX() == 0);
-      return supporter.isFaceSturdy(toward.getOppositeFace(), org.bukkit.block.BlockSupport.FULL);
-    }
-    if (type.contains("WALL_") && data instanceof org.bukkit.block.data.Directional directional)
-      return signBlock.getRelative(directional.getFacing().getOppositeFace()).equals(support);
-    if (type.contains("HANGING_SIGN") && !type.contains("WALL_"))
-      return signBlock.getRelative(org.bukkit.block.BlockFace.UP).equals(support);
-    if (type.endsWith("_SIGN") && !type.contains("WALL_") && !type.contains("HANGING_"))
-      return signBlock.getRelative(org.bukkit.block.BlockFace.DOWN).equals(support);
-    return false;
   }
 
   // Event handlers delegate environmental detection and identity-safe cleanup to
@@ -890,7 +765,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
 
   @EventHandler(priority = EventPriority.LOWEST)
   public void protectBreak(BlockBreakEvent event) {
-    if (supportsRegisteredSign(event.getBlock())) {
+    if (supports.protectedSupport(event.getBlock())) {
       event.setCancelled(true);
       event
           .getPlayer()
@@ -939,7 +814,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
               () -> {
                 if (event.isCancelled()
                     || Bukkit.getWorld(e.world()) != event.getBlock().getWorld()
-                    || !loaded(event.getBlock())
+                    || !SignSupports.loaded(event.getBlock())
                     || event.getBlock().getState() instanceof Sign) return;
                 try {
                   if (generation == null || !generation.equals(store.registrationId(e))) return;
@@ -1074,23 +949,23 @@ public final class WayBridge extends JavaPlugin implements Listener {
 
   @EventHandler(ignoreCancelled = true)
   public void explode(BlockExplodeEvent event) {
-    event.blockList().removeIf(b -> at(b) != null || supportsRegisteredSign(b));
+    event.blockList().removeIf(b -> at(b) != null || supports.protectedSupport(b));
   }
 
   @EventHandler(ignoreCancelled = true)
   public void entityExplode(org.bukkit.event.entity.EntityExplodeEvent event) {
-    event.blockList().removeIf(b -> at(b) != null || supportsRegisteredSign(b));
+    event.blockList().removeIf(b -> at(b) != null || supports.protectedSupport(b));
   }
 
   @EventHandler(ignoreCancelled = true)
   public void piston(BlockPistonExtendEvent event) {
-    if (event.getBlocks().stream().anyMatch(b -> at(b) != null || supportsRegisteredSign(b)))
+    if (event.getBlocks().stream().anyMatch(b -> at(b) != null || supports.protectedSupport(b)))
       event.setCancelled(true);
   }
 
   @EventHandler(ignoreCancelled = true)
   public void pistonRetract(BlockPistonRetractEvent event) {
-    if (event.getBlocks().stream().anyMatch(b -> at(b) != null || supportsRegisteredSign(b)))
+    if (event.getBlocks().stream().anyMatch(b -> at(b) != null || supports.protectedSupport(b)))
       event.setCancelled(true);
   }
 
@@ -1102,10 +977,10 @@ public final class WayBridge extends JavaPlugin implements Listener {
     long started = System.nanoTime();
     try {
       if (at(event.getBlock()) != null) {
-        Block support = signSupport(event.getBlock());
+        Block support = SignSupports.inspect(event.getBlock()).block();
         // Let vanilla detach a sign whose support has vanished. Otherwise
         // preserve the existing registered-sign protection.
-        if (support != null && !loaded(support)) return;
+        if (support != null && !SignSupports.loaded(support)) return;
         if (support == null || support.getType().isAir())
           queueReconciliation(event.getBlock(), "missing support physics");
         else event.setCancelled(true);
