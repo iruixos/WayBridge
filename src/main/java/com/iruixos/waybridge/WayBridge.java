@@ -105,7 +105,10 @@ public final class WayBridge extends JavaPlugin implements Listener {
   // Generation tokens invalidate callbacks after disconnect, death or replacement.
   private final Map<UUID, UUID> activeTeleports = new HashMap<>();
   private final Map<UUID, Location> teleportOrigins = new HashMap<>();
-  private final Map<UUID,Location> submittedDestinations = new HashMap<>();
+  private record Submission(UUID token, Store.Trip route, Location arrival) {}
+  // Only populated during the synchronous call to Player.teleport. Nested events can
+  // invalidate a trip, so the original intent must survive until that call returns.
+  private final Map<UUID,Submission> submissions = new HashMap<>();
   private final Set<String> signUpdateWarnings = new java.util.HashSet<>();
   private static final class PendingTeleport {
     final Location origin;
@@ -360,7 +363,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
     getLogger().info("Loaded " + targets + " warp target" + (targets == 1 ? "" : "s")
         + ", " + warps + " warp sign" + (warps == 1 ? "" : "s"));
   }
-  @Override public void onDisable(){if(repair!=null)repair.clear();if(refreshWorker!=null)refreshWorker.cancel();if(diagnosticWorker!=null)diagnosticWorker.cancel();pendingRefreshChunks.clear();dirtyNetworks.clear();pendingSignRefreshes.clear();if(reconciliation!=null)reconciliation.clear();activeTeleports.clear();teleportOrigins.clear();submittedDestinations.clear();for(UUID id:new ArrayList<>(pendingTeleports.keySet())) cancelCountdown(id,null);privacySelections.clear();relinkSelections.clear();pendingReservations.clear();if(migration!=null)migration.stop();if(store!=null)try{store.close();}catch(Exception e){getLogger().warning(e.toString());}closeDiagnosticLogging();}
+  @Override public void onDisable(){if(repair!=null)repair.clear();if(refreshWorker!=null)refreshWorker.cancel();if(diagnosticWorker!=null)diagnosticWorker.cancel();pendingRefreshChunks.clear();dirtyNetworks.clear();pendingSignRefreshes.clear();if(reconciliation!=null)reconciliation.clear();activeTeleports.clear();teleportOrigins.clear();submissions.clear();for(UUID id:new ArrayList<>(pendingTeleports.keySet())) cancelCountdown(id,null);privacySelections.clear();relinkSelections.clear();pendingReservations.clear();if(migration!=null)migration.stop();if(store!=null)try{store.close();}catch(Exception e){getLogger().warning(e.toString());}closeDiagnosticLogging();}
   private void error(Exception ex){getLogger().severe("Database error: "+ex);}
   private boolean admin(Player p){return p.isOp()||p.hasPermission("waybridge.admin");}
   private boolean region(Player p,Location l){
@@ -661,7 +664,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
   private CompletableFuture<Void> loadArrivalChunks(World world, List<ArrivalChunkLoads.Position> missing, TravelChunks.Trip trip) {
     return arrivalChunks.load(missing, position ->
         travelChunks.load(world, position.x(), position.z()).exceptionally(error -> {
-          getLogger().warning("Unable to load warp-arrival chunk " + position + ": " + error);
+          travelChunks.warnUnavailable(position.toString(), error);
           return null;
         }), position -> {
           if (trip != null) trip.remember(position.x(), position.z());
@@ -1080,6 +1083,10 @@ public final class WayBridge extends JavaPlugin implements Listener {
     // Applies to either hand; teleportation itself is main-hand only.
     event.setCancelled(true);
     if(event.getHand()!=EquipmentSlot.HAND || reconciliation.classify(e)!=SignReconciliationService.Condition.VALID)return;
+    if (migration.holdsRender(e.position())) {
+      event.getPlayer().sendMessage("§eThis sign is waiting for migration or rollback to finish.");
+      return;
+    }
     if(e.kind().equals("TARGET")) {
       refreshTargetSign(e);
       showWarpTargetOptions(event.getPlayer(),e);
@@ -1090,7 +1097,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
     Long last=cooldown.get(p.getUniqueId());
     if(last!=null && System.currentTimeMillis()-last<teleportCooldownMillis())return;
     try{
-      if(activeTeleports.containsKey(p.getUniqueId())||pendingTeleports.containsKey(p.getUniqueId())) {
+      if (activeTeleports.containsKey(p.getUniqueId())||pendingTeleports.containsKey(p.getUniqueId())||submissions.containsKey(p.getUniqueId())) {
         p.sendMessage("§eYou already have a teleport pending.");return;
       }
       Store.Entry t = store.cachedTarget(e.name());
@@ -1198,7 +1205,6 @@ public final class WayBridge extends JavaPlugin implements Listener {
   private void invalidateTeleport(UUID playerId) {
     activeTeleports.remove(playerId);
     teleportOrigins.remove(playerId);
-    submittedDestinations.remove(playerId);
   }
   private boolean currentTeleport(Player player, UUID token) {
     return isEnabled() && player.isOnline() && !player.isDead()
@@ -1211,6 +1217,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
   }
   private boolean routeUsable(Player player,Store.Trip trip) throws SQLException {
     return store.matchesTrip(trip)
+        && !migration.holdsRender(trip.source().position()) && !migration.holdsRender(trip.target().position())
         && reconciliation.classify(trip.source())==SignReconciliationService.Condition.VALID
         && player.hasPermission("waybridge.use") && (admin(player)||store.allowed(trip.target(),player.getUniqueId()));
   }
@@ -1218,7 +1225,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
   private void performTeleport(Player player,Store.Trip trip) {
     if(!player.isOnline()||player.isDead())return;
     UUID playerId=player.getUniqueId();
-    if(activeTeleports.containsKey(playerId)){player.sendMessage("§eYou already have a teleport pending.");return;}
+    if(activeTeleports.containsKey(playerId) || submissions.containsKey(playerId)){player.sendMessage("§eYou already have a teleport pending.");return;}
     UUID token=UUID.randomUUID();
     try {
       if(!routeUsable(player,trip)){player.sendMessage("§cThe Warp, WarpTarget or your access has changed.");return;}
@@ -1238,12 +1245,12 @@ public final class WayBridge extends JavaPlugin implements Listener {
                                 UUID token, boolean recheck) {
     var chunks=travelChunks.begin(destination.getWorld());
     var reads=loadArrivalChunks(destination.getWorld(), missingArrivalChunks(destination,chunks), chunks);
-    chunks.finish(reads,failure->finishTeleport(player,trip,destination,token,recheck,failure));
+    chunks.finish(reads, () -> currentTeleport(player, token), failure -> finishTeleport(player,trip,destination,token,recheck,failure));
   }
 
   private void finishTeleport(Player player, Store.Trip trip, Location destination,
                               UUID token, boolean recheck, Throwable failure) {
-    if(!currentTeleport(player,token))return;
+    if (!currentTeleport(player,token)) return;
     UUID playerId=player.getUniqueId();
     try {
       if(!routeUsable(player,trip)){
@@ -1276,8 +1283,13 @@ public final class WayBridge extends JavaPlugin implements Listener {
       // Candidate chunks are loaded. Commit now on the main thread so there
       // is no second asynchronous interval after the final identity check.
       Location departure=player.getLocation().clone();
-      submittedDestinations.put(playerId,arrival.clone());
-      boolean ok=player.teleport(arrival,PlayerTeleportEvent.TeleportCause.PLUGIN);
+      boolean ok;
+      submissions.put(playerId, new Submission(token, trip, arrival.clone()));
+      try {
+        ok = player.teleport(arrival, PlayerTeleportEvent.TeleportCause.PLUGIN);
+      } finally {
+        submissions.remove(playerId);
+      }
       if(!currentTeleport(player,token))return;
       invalidateTeleport(playerId);
       if(!ok || !sameDestination(arrival,player.getLocation())){
@@ -1292,6 +1304,31 @@ public final class WayBridge extends JavaPlugin implements Listener {
     }
   }
 
+  private boolean submitted(UUID id, Location to) {
+    Submission submission = submissions.get(id);
+    return submission != null && sameDestination(submission.arrival(), to);
+  }
+
+  // A listener can change the destination, terrain, permissions or route while
+  // Bukkit is dispatching the teleport. Reject a changed trip before Paper moves
+  // the player. Do not interfere with teleports outside our own submission.
+  @EventHandler(priority=EventPriority.HIGHEST, ignoreCancelled=true)
+  public void validateDeparture(PlayerTeleportEvent event) {
+    if (submissions.isEmpty() || event.getCause() != PlayerTeleportEvent.TeleportCause.PLUGIN) return;
+    Player player = event.getPlayer();
+    Submission sent = submissions.get(player.getUniqueId());
+    if (sent == null) return;
+    try {
+      if (currentTeleport(player, sent.token()) && sameDestination(sent.arrival(), event.getTo())
+          && routeUsable(player, sent.route())
+          && reconciliation.classify(sent.route().target()) == SignReconciliationService.Condition.VALID
+          && search.stillSafe(sent.arrival())) return;
+    } catch (SQLException | RuntimeException ex) {
+      getLogger().warning("Could not revalidate departure: " + ex.getMessage());
+    }
+    event.setCancelled(true);
+  }
+
   private static boolean sameDestination(Location a,Location b) {
     return a!=null && b!=null && a.getWorld()==b.getWorld() && a.distanceSquared(b)<1.0e-8;
   }
@@ -1304,7 +1341,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
       cancelCountdown(id,event.getPlayer(),"§cTeleport cancelled: you moved.");
     Location origin=teleportOrigins.get(id);
     if(origin!=null&&event.getTo()!=null&&moved(origin,event.getTo())
-        && !sameDestination(submittedDestinations.get(id),event.getTo())){
+        && !submitted(id, event.getTo())){
       invalidateTeleport(id);
       event.getPlayer().sendMessage("§cTeleport cancelled: you moved.");
     }
@@ -1330,7 +1367,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
       cancelCountdown(event.getPlayer().getUniqueId(),event.getPlayer(),"§cTeleport cancelled: your location changed.");
     UUID id=event.getPlayer().getUniqueId();
     if(activeTeleports.containsKey(id) && !(event.getCause()==PlayerTeleportEvent.TeleportCause.PLUGIN
-        && sameDestination(submittedDestinations.get(id),event.getTo())))invalidateTeleport(id);
+        && submitted(id, event.getTo())))invalidateTeleport(id);
   }
   @EventHandler(ignoreCancelled=true) public void explode(BlockExplodeEvent event){event.blockList().removeIf(b->at(b)!=null||supportsRegisteredSign(b));}
   @EventHandler(ignoreCancelled=true) public void entityExplode(org.bukkit.event.entity.EntityExplodeEvent event){event.blockList().removeIf(b->at(b)!=null||supportsRegisteredSign(b));}

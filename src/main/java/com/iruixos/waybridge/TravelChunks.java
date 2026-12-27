@@ -12,6 +12,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -42,12 +43,12 @@ final class TravelChunks {
             available.add(new Position(x, z));
         }
 
-        void finish(CompletableFuture<Void> reads, Consumer<Throwable> commit) {
+        void finish(CompletableFuture<Void> reads, BooleanSupplier current, Consumer<Throwable> commit) {
             // Leave the original move or sign event before teleporting.
             reads.whenComplete((unused, failure) -> {
                 if (plugin.isEnabled()) {
                     plugin.getServer().getScheduler().runTaskLater(plugin,
-                            () -> validate(failure, commit), 1L);
+                            () -> { if (current.getAsBoolean()) validate(failure, commit); }, 1L);
                 }
             });
         }
@@ -71,7 +72,10 @@ final class TravelChunks {
             // Paper completes these loads on the server thread. Revalidate
             // the trip immediately, without another scheduling gap.
             ready.whenComplete((ignored, error) -> {
-                if (plugin.isEnabled()) commit.accept(error);
+                if (!plugin.isEnabled()) return;
+                if (plugin.getServer().getWorld(worldId) != world) {
+                    commit.accept(new IllegalStateException("Destination world changed during refresh"));
+                } else commit.accept(error);
             });
         }
 
