@@ -88,7 +88,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
   private WayBridgeCommands commands;
 
   static boolean validName(String name, int max) {
-    return name.length() <= max && NAME.matcher(name).matches();
+    return !name.isBlank() && name.length() <= max && NAME.matcher(name).matches();
   }
 
   private static final Pattern NAME = Pattern.compile("[A-Za-z0-9_ -]{1,16}");
@@ -151,9 +151,9 @@ public final class WayBridge extends JavaPlugin implements Listener {
       for (var chunk : world.getLoadedChunks())
         queueChunk(world.getUID(), chunk.getX(), chunk.getZ());
     }
-    Objects.requireNonNull(getCommand("waybridge")).setExecutor(commands);
-    Objects.requireNonNull(getCommand("waybridge"))
-        .setTabCompleter(new WayBridgeTabCompleter(store));
+    var command = Objects.requireNonNull(getCommand("waybridge"));
+    command.setExecutor(commands);
+    command.setTabCompleter(new WayBridgeTabCompleter(store));
     logStartupBanner();
   }
 
@@ -619,7 +619,9 @@ public final class WayBridge extends JavaPlugin implements Listener {
       return;
     }
     boolean requestedPrivate = target && lines.get(2).trim().equalsIgnoreCase("Private");
-    String originalData = b.getBlockData().getAsString();
+    if (!(b.getState() instanceof Sign original)) return;
+    String originalData = original.getBlockData().getAsString();
+    var originalBack = List.copyOf(original.getSide(org.bukkit.block.sign.Side.BACK).lines());
     // Even a rejection can remove a sign. Verify the committed edit before any
     // mutation, including refunds, and never open a chunk for a delayed event.
     Bukkit.getScheduler()
@@ -635,6 +637,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
                   || !(b.getState() instanceof Sign sign)
                   || !sign.getBlockData().getAsString().equals(originalData)
                   || !signText(sign.getSide(org.bukkit.block.sign.Side.FRONT).lines()).equals(lines)
+                  || !originalBack.equals(sign.getSide(org.bukkit.block.sign.Side.BACK).lines())
                   || !region(p, b.getLocation())) return;
               if (mamProtected(b)) {
                 p.sendMessage("§cThis sign intersects protected Mark & Mantle infrastructure.");

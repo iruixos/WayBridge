@@ -104,6 +104,7 @@ final class WayBridgeCommands implements CommandExecutor {
       try {
         page = Integer.parseInt(args[1]);
       } catch (NumberFormatException ignored) {
+        // Fall back to the first page.
       }
     sendHelp(sender, page);
   }
@@ -458,10 +459,6 @@ final class WayBridgeCommands implements CommandExecutor {
   }
 
   private void reservationCommand(CommandSender sender, String[] args) {
-    if (!sender.hasPermission("waybridge.admin")) {
-      sender.sendMessage("§cAdministrator permission required.");
-      return;
-    }
     if (args.length < 2) {
       reservationMessage(
           sender, "Usage: /waybridge reservation info <name> | clear <name> | confirm <token>");
@@ -626,23 +623,20 @@ final class WayBridgeCommands implements CommandExecutor {
       helpLine(sender, "/waybridge invite <target> <player>", "Grant private access");
       helpLine(sender, "/waybridge uninvite <target> <player>", "Revoke private access");
       helpLine(sender, "/waybridge invites <target>", "List invited players");
-      if (sender.hasPermission("waybridge.admin"))
+      if (sender.hasPermission("waybridge.admin")) {
         helpLine(
             sender,
             "/waybridge repair scan | list | cleanup",
             "Review and safely remove missing sign registrations (admin)");
-      if (sender.hasPermission("waybridge.admin"))
         helpLine(
             sender, "/waybridge reservation info <name>", "Inspect a name reservation (admin)");
-      if (sender.hasPermission("waybridge.admin"))
         helpLine(
             sender,
             "/waybridge reservation clear <name>",
             "Safely clear a name reservation with confirmation (admin)");
-      if (sender.hasPermission("waybridge.admin"))
         helpLine(sender, "/waybridge reload", "Reload configuration (admin)");
-      if (sender.hasPermission("waybridge.admin"))
         helpLine(sender, "/waybridge migrate", "SignWarpX migration and rollback wizards (admin)");
+      }
       sender.sendMessage(
           Component.text(
               "  Registered signs cannot be edited; break and recreate them", NamedTextColor.GRAY));
