@@ -71,4 +71,31 @@ public class SignWarpSourceTest {
     assertThrows(SQLException.class, () -> SignWarpSource.read(missing, 16));
     assertFalse(missing.exists());
   }
+
+  @Test
+  public void invalidFirstOwnerStillMakesTheNameAmbiguous() throws Exception {
+    var file =
+        db(
+            "CREATE TABLE warps(name,world,x,y,z,creator_uuid,is_private)",
+            "INSERT INTO warps VALUES('Market','world',0,63,3,'invalid',1)",
+            "INSERT INTO warps VALUES('MARKET','world',0,63,3,'" + owner + "',0)");
+    var source = SignWarpSource.read(file, 16);
+    assertTrue(source.destinations().isEmpty());
+    assertEquals(2, source.skipped());
+  }
+
+  @Test
+  public void malformedCoordinatesCannotBeCoercedIntoARealBlock() throws Exception {
+    var file =
+        db(
+            "CREATE TABLE warps(name,world,x,y,z)",
+            "INSERT INTO warps VALUES('String','world','none',63,3)",
+            "INSERT INTO warps VALUES('Overflow','world',0,63,4294967296)",
+            "INSERT INTO warps VALUES('Fraction','world',0,63.125,0)",
+            "INSERT INTO warps VALUES('Valid','world','-7',63.0,0)");
+    var source = SignWarpSource.read(file, 16);
+    assertEquals(3, source.skipped());
+    assertEquals(-7, source.destinations().get("valid").x());
+    assertEquals(63, source.destinations().get("valid").y());
+  }
 }

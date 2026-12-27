@@ -405,7 +405,7 @@ final class Migration {
             say(sender, "Finish or cancel the current scan first.");
             return;
           }
-          if (sender instanceof Player p) wizardOwner = p.getUniqueId();
+          wizardOwner = sender instanceof Player p ? p.getUniqueId() : null;
           selectedProvider = provider;
           scanFinished = false;
           reviewReady = false;
@@ -492,6 +492,7 @@ final class Migration {
       consoleViewer = null;
       candidates.clear();
       scanFinished = false;
+      wizardOwner = null;
       say(sender, "Scan cancelled. No signs modified.");
       wizard(sender);
       return;
@@ -523,7 +524,11 @@ final class Migration {
         applied = false;
         confirmUntil = 0;
         advanceWizard();
-        if (!readSource(sender)) return;
+        if (!readSource(sender)) {
+          wizardOwner = null;
+          return;
+        }
+        wizardOwner = sender instanceof Player p ? p.getUniqueId() : null;
         if (args.length >= 3 && args[2].equalsIgnoreCase("all")) {
           if (!(sender instanceof Player p)) {
             say(sender, "Full scan confirmation requires an in-game administrator.");
@@ -782,8 +787,40 @@ final class Migration {
     }
   }
 
+  // Sign and target chunks can be visited in either order. Reconcile the complete
+  // discovery set before review, without assigning ownership by name alone.
+  private void excludeUnresolvedRoutes() {
+    Set<String> targets = new HashSet<>();
+    Set<String> conflicts = new HashSet<>();
+    for (var c : candidates.values()) {
+      if (!c.kind().equals("TARGET")) continue;
+      String key = c.name().toLowerCase(Locale.ROOT);
+      if (!targets.add(key) || c.owner() == null) conflicts.add(key);
+    }
+    int before = candidates.size();
+    candidates
+        .values()
+        .removeIf(
+            c -> {
+              String key = c.name().toLowerCase(Locale.ROOT);
+              return conflicts.contains(key)
+                  || (!targets.contains(key) && c.existingTargetId() == null);
+            });
+    int skipped = before - candidates.size();
+    if (skipped > 0) {
+      failures += skipped;
+      plugin
+          .getLogger()
+          .warning(
+              "Skipped "
+                  + skipped
+                  + " legacy signs with duplicate, ownerless or missing destinations. Resolve and rescan.");
+    }
+  }
+
   private void finish() {
     scanning = false;
+    excludeUnresolvedRoutes();
     scanFinished = true;
     advanceWizard();
     if (ticker != null) {
@@ -1192,6 +1229,7 @@ final class Migration {
                 false,
                 sender,
                 () -> {
+                  wizardOwner = null;
                   applied = true;
                   scanFinished = false;
                   reviewReady = false;

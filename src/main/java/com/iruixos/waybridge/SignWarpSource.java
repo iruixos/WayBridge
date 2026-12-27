@@ -2,6 +2,7 @@ package com.iruixos.waybridge;
 
 import java.io.File;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.HashMap;
@@ -21,10 +22,20 @@ record SignWarpSource(
     destinations = Map.copyOf(destinations);
   }
 
+  // SQLite's getInt silently converts text, truncates fractions and wraps large values.
+  private static Integer coordinate(String raw) {
+    if (raw == null) return null;
+    try {
+      return new BigDecimal(raw.trim()).intValueExact();
+    } catch (NumberFormatException | ArithmeticException malformed) {
+      return null;
+    }
+  }
+
   static SignWarpSource read(File file, int maxNameLength) throws IOException, SQLException {
     String path = file.getCanonicalFile().toURI().toASCIIString();
     var byName = new HashMap<String, Destination>();
-    var ambiguous = new HashSet<String>();
+    var seen = new HashSet<String>();
     try (var db = DriverManager.getConnection("jdbc:sqlite:" + path + "?mode=ro");
         var stmt = db.createStatement()) {
       var columns = new HashSet<String>();
@@ -55,17 +66,17 @@ record SignWarpSource(
           String key = name.toLowerCase(Locale.ROOT);
           // Neither the first row's owner nor the last row's privacy is authoritative
           // for two legacy names that collide under WayBridge's naming rules.
-          if (ambiguous.contains(key)) continue;
-          if (byName.remove(key) != null) {
-            ambiguous.add(key);
+          // Count even a malformed first row. A valid duplicate cannot override it.
+          if (!seen.add(key)) {
+            byName.remove(key);
             continue;
           }
-          if (!WayBridge.validName(name, maxNameLength)
-              || world == null
-              || world.isBlank()
-              || rows.getObject(3) == null
-              || rows.getObject(4) == null
-              || rows.getObject(5) == null) continue;
+          if (!WayBridge.validName(name, maxNameLength) || world == null || world.isBlank())
+            continue;
+          Integer x = coordinate(rows.getString(3));
+          Integer y = coordinate(rows.getString(4));
+          Integer z = coordinate(rows.getString(5));
+          if (x == null || y == null || z == null) continue;
           UUID owner = null;
           String uuid = rows.getString(6);
           if (uuid != null && !uuid.isBlank()) {
@@ -79,10 +90,7 @@ record SignWarpSource(
           String flag = rows.getString(7);
           boolean restricted =
               flag == null || !("0".equals(flag.trim()) || "false".equalsIgnoreCase(flag.trim()));
-          byName.put(
-              key,
-              new Destination(
-                  name, world, rows.getInt(3), rows.getInt(4), rows.getInt(5), owner, restricted));
+          byName.put(key, new Destination(name, world, x, y, z, owner, restricted));
         }
       }
       return new SignWarpSource(
