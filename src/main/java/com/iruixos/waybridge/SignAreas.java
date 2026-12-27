@@ -11,14 +11,17 @@ import org.bukkit.util.BoundingBox;
 
 /** Main-thread index of committed registrations. Range views visit only populated chunks. */
 final class SignAreas {
-  private final Map<UUID, NavigableMap<Integer, NavigableMap<Integer, Set<Store.Entry>>>> worlds = new HashMap<>();
+  private final Map<UUID, NavigableMap<Integer, NavigableMap<Integer, Set<Store.Entry>>>> worlds =
+      new HashMap<>();
 
   void update(Store.Entry sign, boolean add) {
     int cx = sign.x() >> 4, cz = sign.z() >> 4;
     if (add) {
-      worlds.computeIfAbsent(sign.world(), k -> new TreeMap<>())
+      worlds
+          .computeIfAbsent(sign.world(), k -> new TreeMap<>())
           .computeIfAbsent(cx, k -> new TreeMap<>())
-          .computeIfAbsent(cz, k -> new HashSet<>()).add(sign);
+          .computeIfAbsent(cz, k -> new HashSet<>())
+          .add(sign);
       return;
     }
     var columns = worlds.get(sign.world());
@@ -46,12 +49,16 @@ final class SignAreas {
     for (var rows : columns.subMap(chunk(minX), true, chunk(maxX), true).values())
       for (var signs : rows.subMap(firstZ, true, lastZ, true).values())
         for (var s : signs)
-          if (s.x() > minX && s.x() < maxX && s.y() > minY && s.y() < maxY && s.z() > minZ && s.z() < maxZ)
-            return true;
+          if (s.x() > minX
+              && s.x() < maxX
+              && s.y() > minY
+              && s.y() < maxY
+              && s.z() > minZ
+              && s.z() < maxZ) return true;
     return false;
   }
 
   private static int chunk(double coordinate) {
-    return (int)Math.floor(coordinate) >> 4;
+    return (int) Math.floor(coordinate) >> 4;
   }
 }

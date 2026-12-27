@@ -14,7 +14,8 @@ final class SuperintendentTravel {
   private final Method acquire;
 
   static SuperintendentTravel bind(Plugin provider) throws ReflectiveOperationException {
-    return new SuperintendentTravel(Class.forName(SERVICE, false, provider.getClass().getClassLoader()));
+    return new SuperintendentTravel(
+        Class.forName(SERVICE, false, provider.getClass().getClassLoader()));
   }
 
   SuperintendentTravel(Class<?> type) throws NoSuchMethodException {
@@ -27,12 +28,14 @@ final class SuperintendentTravel {
     CompletableFuture<Void> start() throws SQLException;
   }
 
-  void prepare(ServicesManager services, Preparation preparation) throws SQLException, ReflectiveOperationException {
+  void prepare(ServicesManager services, Preparation preparation)
+      throws SQLException, ReflectiveOperationException {
     // A provider may unregister while the plugin remains enabled. Never cache the service.
     Object service = services.load(type);
     if (service == null) return;
     Object decision = acquire.invoke(service);
-    if (!(decision instanceof Optional<?> result) || !(result.orElse(null) instanceof AutoCloseable permit)) return;
+    if (!(decision instanceof Optional<?> result)
+        || !(result.orElse(null) instanceof AutoCloseable permit)) return;
     try {
       preparation.start().whenComplete((ignored, error) -> release(permit));
     } catch (SQLException | RuntimeException | LinkageError failure) {
@@ -46,7 +49,8 @@ final class SuperintendentTravel {
       permit.close();
     } catch (Exception | LinkageError ex) {
       // The service contract specifies a non-throwing, thread-safe close.
-      java.util.logging.Logger.getLogger("WayBridge").warning("Unable to release travel permit: " + ex);
+      java.util.logging.Logger.getLogger("WayBridge")
+          .warning("Unable to release travel permit: " + ex);
     }
   }
 }

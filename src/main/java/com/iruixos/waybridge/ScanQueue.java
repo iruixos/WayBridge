@@ -16,8 +16,11 @@ import java.util.regex.Pattern;
 /** Compact read-only region enumeration. No Bukkit objects cross onto the I/O worker. */
 final class ScanQueue {
   record Folder(UUID world, Path region) {}
+
   record Position(UUID world, int x, int z) {}
+
   private record Region(UUID world, int baseX, int baseZ, BitSet slots) {}
+
   private static final Pattern FILE = Pattern.compile("r\\.(-?\\d+)\\.(-?\\d+)\\.mca");
   private final ArrayDeque<Region> regions = new ArrayDeque<>();
   private final ArrayDeque<Position> loaded = new ArrayDeque<>();
@@ -29,9 +32,17 @@ final class ScanQueue {
     total++;
   }
 
-  boolean isEmpty() { return loaded.isEmpty() && regions.isEmpty(); }
-  long total() { return total; }
-  int failures() { return failures; }
+  boolean isEmpty() {
+    return loaded.isEmpty() && regions.isEmpty();
+  }
+
+  long total() {
+    return total;
+  }
+
+  int failures() {
+    return failures;
+  }
 
   Position remove() {
     if (!loaded.isEmpty()) return loaded.removeFirst();
@@ -42,7 +53,8 @@ final class ScanQueue {
     return new Position(region.world(), region.baseX() + (slot & 31), region.baseZ() + (slot >> 5));
   }
 
-  static ScanQueue enumerate(Collection<Folder> folders, BooleanSupplier cancelled, Consumer<String> warn) {
+  static ScanQueue enumerate(
+      Collection<Folder> folders, BooleanSupplier cancelled, Consumer<String> warn) {
     var queue = new ScanQueue();
     for (Folder folder : folders) {
       if (cancelled.getAsBoolean()) break;

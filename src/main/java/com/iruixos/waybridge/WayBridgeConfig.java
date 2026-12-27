@@ -11,23 +11,30 @@ import org.bukkit.configuration.file.YamlConfiguration;
 final class WayBridgeConfig {
   private WayBridgeConfig() {}
 
-  static YamlConfiguration load(File file, Reader resource) throws IOException, InvalidConfigurationException {
+  static YamlConfiguration load(File file, Reader resource)
+      throws IOException, InvalidConfigurationException {
     var defaults = new YamlConfiguration();
     defaults.load(resource);
     var candidate = new YamlConfiguration();
     candidate.load(file);
     for (var key : defaults.getKeys(true)) {
       Object value = candidate.get(key);
-      if (value == null) continue;  // Older configuration files may omit new keys.
-      boolean valid = switch (defaults.get(key)) {
-        case ConfigurationSection section -> value instanceof ConfigurationSection;
-        case Integer i -> value instanceof Integer || (key.equals("teleport-cooldown-seconds") && value instanceof Long);
-        case Number n -> value instanceof Number actual && Double.isFinite(actual.doubleValue());
-        case Boolean flag -> value instanceof Boolean;
-        case String text -> value instanceof String;
-        default -> true;
-      };
-      if (!valid) throw new InvalidConfigurationException("Unexpected value type or non-finite number at " + key);
+      if (value == null) continue; // Older configuration files may omit new keys.
+      boolean valid =
+          switch (defaults.get(key)) {
+            case ConfigurationSection section -> value instanceof ConfigurationSection;
+            case Integer i ->
+                value instanceof Integer
+                    || (key.equals("teleport-cooldown-seconds") && value instanceof Long);
+            case Number n ->
+                value instanceof Number actual && Double.isFinite(actual.doubleValue());
+            case Boolean flag -> value instanceof Boolean;
+            case String text -> value instanceof String;
+            default -> true;
+          };
+      if (!valid)
+        throw new InvalidConfigurationException(
+            "Unexpected value type or non-finite number at " + key);
     }
     candidate.setDefaults(defaults);
     return candidate;

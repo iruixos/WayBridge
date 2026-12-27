@@ -16,8 +16,8 @@ final class ArrivalChunkLoads {
 
   private final Map<Position, CompletableFuture<?>> pending = new HashMap<>();
 
-  static List<Position> missing(UUID world, int x, int z, int configuredRadius,
-                                BiPredicate<Integer, Integer> loaded) {
+  static List<Position> missing(
+      UUID world, int x, int z, int configuredRadius, BiPredicate<Integer, Integer> loaded) {
     int margin = Math.clamp(configuredRadius, 1, 8) + 1;
     List<Position> result = new ArrayList<>();
     for (int cx = (x - margin) >> 4; cx <= (x + margin) >> 4; cx++) {
@@ -28,14 +28,15 @@ final class ArrivalChunkLoads {
     return result;
   }
 
-  CompletableFuture<Void> load(List<Position> positions,
-                               Function<Position, CompletableFuture<?>> request) {
+  CompletableFuture<Void> load(
+      List<Position> positions, Function<Position, CompletableFuture<?>> request) {
     return load(positions, request, position -> {});
   }
 
-  CompletableFuture<Void> load(List<Position> positions,
-                               Function<Position, CompletableFuture<?>> request,
-                               Consumer<Position> onLoaded) {
+  CompletableFuture<Void> load(
+      List<Position> positions,
+      Function<Position, CompletableFuture<?>> request,
+      Consumer<Position> onLoaded) {
     List<CompletableFuture<?>> loads = new ArrayList<>(positions.size());
     for (Position position : positions) {
       CompletableFuture<?> future = pending.get(position);
@@ -52,9 +53,11 @@ final class ArrivalChunkLoads {
         future.whenComplete((chunk, failure) -> pending.remove(position, submitted));
       }
       // Each trip retains its own interest, including a read started by a countdown.
-      loads.add(future.thenAccept(chunk -> {
-        if (chunk != null) onLoaded.accept(position);
-      }));
+      loads.add(
+          future.thenAccept(
+              chunk -> {
+                if (chunk != null) onLoaded.accept(position);
+              }));
     }
     return CompletableFuture.allOf(loads.toArray(CompletableFuture<?>[]::new));
   }
