@@ -365,12 +365,15 @@ public final class WayBridge extends JavaPlugin implements Listener {
   private void error(Exception ex){getLogger().severe("Database error: "+ex);}
   private boolean admin(Player p){return p.isOp()||p.hasPermission("waybridge.admin");}
   private boolean region(Player p,Location l){
-    if(!getConfig().getBoolean("respect-worldguard",true)||!getServer().getPluginManager().isPluginEnabled("WorldGuard"))return true;
+    if (!getConfig().getBoolean("respect-worldguard", true)) return true;
+    var protection = getServer().getPluginManager().getPlugin("WorldGuard");
+    if (protection == null) return true;
+    if (!protection.isEnabled()) return false;
     try {
       var query=WorldGuard.getInstance().getPlatform().getRegionContainer().createQuery();
       var local=WorldGuardPlugin.inst().wrapPlayer(p);
       return query.testState(BukkitAdapter.adapt(l),local,Flags.BUILD);
-    }catch(Exception e){getLogger().warning("WorldGuard check failed: "+e);return false;}
+    } catch (RuntimeException | LinkageError e) { getLogger().warning("WorldGuard check failed: " + e); return false; }
   }
   /**
    * Public integration API for other plugins, including VanillaPlusSuite.
@@ -429,7 +432,6 @@ public final class WayBridge extends JavaPlugin implements Listener {
     }catch(ReflectiveOperationException|RuntimeException ex){return true;}
   }
 
-  private boolean sign(Block b){return b.getState() instanceof Sign;}
   private Store.Entry at(Block b){return store.cachedAt(b.getWorld().getUID(),b.getX(),b.getY(),b.getZ());}
 
   private void enqueueSign(Store.Entry entry){
@@ -629,7 +631,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
     if(!(b.getState() instanceof Sign))return;
     // Wall-sign and hanging-sign block materials are not inventory items.
     // Capture the actual vanilla drops before removing the invalid block.
-    Collection<ItemStack> drops = new ArrayList<>(b.getDrops());
+    Collection<ItemStack> drops = p.getGameMode() == org.bukkit.GameMode.CREATIVE ? List.of() : new ArrayList<>(b.getDrops());
     Location dropLocation=b.getLocation().add(0.5,0.5,0.5);
     b.setType(Material.AIR,false);
     for(ItemStack drop:drops)if(!drop.getType().isAir())
@@ -639,7 +641,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
   // WayBridge does not provide access to the roof of a Nether dimension. Keep this
   // rule independent of the general collision and landing-area checks: bedrock
   // roof locations can otherwise appear perfectly safe to stand on.
-  private static boolean netherRoof(World world, int feetY) {
+  static boolean netherRoof(World world, int feetY) {
     return world != null && world.getEnvironment() == World.Environment.NETHER && feetY >= 128;
   }
 
@@ -890,20 +892,47 @@ public final class WayBridge extends JavaPlugin implements Listener {
     if (target != null && target.owner().equals(owner)) enqueueSign(target);
     dirtyNetworks.put(new NetworkKey(name.toLowerCase(Locale.ROOT), owner), 0L);
   }
-  @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void create(SignChangeEvent event){
-    if(event.getSide()!=org.bukkit.block.sign.Side.FRONT)return;
-    String header=net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(event.line(0)==null?Component.empty():event.line(0)).trim();
-    boolean target=targetHeader(header);boolean warp=warpHeader(header);if(!target&&!warp)return;
-    Player p=event.getPlayer();String name=net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(event.line(1)==null?Component.empty():event.line(1)).trim();
-    if(!NAME.matcher(name).matches()||name.length()>getConfig().getInt("max-name-length",16)){p.sendMessage("§cInvalid name: use up to 16 letters, digits, spaces, _ or -.");return;}
-    if(!p.hasPermission(target?"waybridge.create.target":"waybridge.create.warp")||!region(p,event.getBlock().getLocation())){p.sendMessage("§cYou cannot register a sign here.");return;}
-    // Delay until the sign change is committed, and verify it remains unchanged.
-    boolean requestedPrivate=target&&net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(event.line(2)==null?Component.empty():event.line(2)).trim().equalsIgnoreCase("Private");
-    Bukkit.getScheduler().runTask(this,()->{
-      Block b=event.getBlock();if(!(b.getState() instanceof Sign sign))return;
-      if(mamProtected(b)){p.sendMessage("§cThis sign intersects protected Mark & Mantle infrastructure.");return;}
+  private static final net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer PLAIN =
+      net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText();
+
+  private static List<String> signText(List<Component> lines) {
+    return lines.stream().map(line -> line == null ? "" : PLAIN.serialize(line)).toList();
+  }
+
+  @EventHandler(priority=EventPriority.MONITOR, ignoreCancelled=true)
+  public void create(SignChangeEvent event) {
+    if (event.getSide() != org.bukkit.block.sign.Side.FRONT) return;
+    List<String> lines = signText(event.lines());
+    String header = lines.getFirst().trim();
+    boolean target = targetHeader(header), warp = warpHeader(header);
+    if (!target && !warp) return;
+    Player p = event.getPlayer();
+    Block b = event.getBlock();
+    String name = lines.get(1).trim();
+    int max = Math.clamp(getConfig().getInt("max-name-length", 16), 1, 16);
+    if (!NAME.matcher(name).matches() || name.length() > max) {
+      p.sendMessage("§cInvalid name. Use up to " + max + " letters, digits, spaces, _ or -.");
+      return;
+    }
+    String permission = target ? "waybridge.create.target" : "waybridge.create.warp";
+    if (!p.hasPermission(permission) || !region(p, b.getLocation())) {
+      p.sendMessage("§cYou cannot register a sign here.");
+      return;
+    }
+    boolean requestedPrivate = target && lines.get(2).trim().equalsIgnoreCase("Private");
+    String originalData = b.getBlockData().getAsString();
+    // Even a rejection can remove a sign. Verify the committed edit before any
+    // mutation, including refunds, and never open a chunk for a delayed event.
+    Bukkit.getScheduler().runTask(this, () -> {
+      if (event.isCancelled() || !p.isOnline() || !p.hasPermission(permission)
+          || Bukkit.getWorld(b.getWorld().getUID()) != b.getWorld()
+          || !b.getWorld().isChunkLoaded(b.getX() >> 4, b.getZ() >> 4)
+          || at(b) != null || !(b.getState() instanceof Sign sign)
+          || !sign.getBlockData().getAsString().equals(originalData)
+          || !signText(sign.getSide(org.bukkit.block.sign.Side.FRONT).lines()).equals(lines)
+          || !region(p, b.getLocation())) return;
+      if (mamProtected(b)) { p.sendMessage("§cThis sign intersects protected Mark & Mantle infrastructure."); return; }
       try {
-        if(store.at(b.getLocation())!=null)return;
         if (target && netherRoof(b.getWorld(), b.getY())) {
           rejectWarp(b, p, "WarpTargets cannot be registered above the Nether ceiling (Y=128 or higher).");
           return;
@@ -916,14 +945,10 @@ public final class WayBridge extends JavaPlugin implements Listener {
           rejectWarp(b,p,"WayBridge signs cannot be attached to "+unsafeSupport+". Place the sign on a permanent block instead.");
           return;
         }
-        Store.Entry t=store.target(name);UUID claim=store.claim(name);
+        Store.Entry t=store.target(name);UUID claim=target ? store.claim(name) : null;
         if(target&&(t!=null||(claim!=null&&!claim.equals(p.getUniqueId())))){p.sendMessage("§cThat warp name is already reserved.");return;}
         if(warp&&t==null){rejectWarp(b,p,"Create the WarpTarget first.");return;}
         if(warp&&!store.allowed(t,p.getUniqueId())&&!admin(p)){rejectWarp(b,p,"This WarpTarget is private.");return;}
-        var front=sign.getSide(org.bukkit.block.sign.Side.FRONT);
-        String actual=net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(front.line(0)).trim();
-        var plain=net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText();
-        if(!actual.equalsIgnoreCase(header) || !plain.serialize(front.line(1)).trim().equalsIgnoreCase(name))return;
         Store.Entry e=new Store.Entry(target?"TARGET":"WARP",name,p.getUniqueId(),b.getWorld().getUID(),b.getX(),b.getY(),b.getZ(),target?null:t.owner());
         store.add(e,requestedPrivate);
         enqueueSign(e);
@@ -933,7 +958,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
         if(warp)effect(t.location(),"linked-target");
         registrationMessage(p,e,true);
         Block support=signSupport(b);
-        if(support!=null && support.getType().hasGravity()){
+        if(support!=null && loaded(support) && support.getType().hasGravity()){
           p.sendMessage("§e[WayBridge] Warning: This sign is attached to a gravity-affected block ("+support.getType().name().toLowerCase(Locale.ROOT).replace('_',' ')+").");
           p.sendMessage("§eIf the support falls and destroys the sign, WayBridge will deregister the warp automatically.");
         }
@@ -961,13 +986,25 @@ public final class WayBridge extends JavaPlugin implements Listener {
       return signBlock.getRelative(org.bukkit.block.BlockFace.DOWN);
     return null;
   }
-  private String unsafeRegistrationSupport(Block signBlock) {
-    Block support=signSupport(signBlock);
-    if(support==null)return null;
-    String material=support.getType().name();
-    if(material.equals("TNT"))return "TNT";
-    if(material.equals("STRAW_BED"))return "straw beds";
-    return null;
+  private static boolean loaded(Block block) {
+    return block.getWorld().isChunkLoaded(block.getX() >> 4, block.getZ() >> 4);
+  }
+
+  String unsafeRegistrationSupport(Block signBlock) {
+    if (signBlock.getBlockData() instanceof org.bukkit.block.data.type.WallHangingSign hanging) {
+      for (var face : horizontalFaces(hanging.getFacing())) {
+        Block support = signBlock.getRelative(face);
+        if (!loaded(support)) return "an unavailable support";
+        if (attachedTo(signBlock, support) && support.getType() == Material.TNT) return "TNT";
+      }
+    }
+    Block support = signSupport(signBlock);
+    if (support == null || !loaded(support) || support.getType().isAir()) return "a missing support";
+    return switch (support.getType().name()) {
+      case "TNT" -> "TNT";
+      case "STRAW_BED" -> "straw beds";
+      default -> null;
+    };
   }
   // A player can break an adjacent supporting block without directly breaking a sign.
   // Protect the support regardless of sign ownership: remove the sign directly
@@ -977,7 +1014,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
   // The floor beneath either half can also cause the bed to pop off when removed.
   private boolean supportsRegisteredSign(Block support) {
     if(!store.maySupportSign(support.getWorld().getUID(),support.getX(),support.getY(),support.getZ()))return false;
-    if(directlySupportsRegisteredSign(support))return true;
+    if (!loaded(support) || directlySupportsRegisteredSign(support)) return true;
     if(support.getBlockData() instanceof org.bukkit.block.data.type.Bed)
       return bedHasRegisteredSign(support);
     Block above=support.getRelative(org.bukkit.block.BlockFace.UP);
@@ -1006,6 +1043,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
     org.bukkit.block.BlockFace towardOther=bed.getPart()==org.bukkit.block.data.type.Bed.Part.FOOT
         ? bed.getFacing() : bed.getFacing().getOppositeFace();
     Block other=half.getRelative(towardOther);
+    if (!loaded(other)) return directlySupportsRegisteredSign(other);
     // Only associate the two halves of the same intact bed, never a neighbouring bed.
     if(!(other.getBlockData() instanceof org.bukkit.block.data.type.Bed otherBed)
         || otherBed.getPart()==bed.getPart()
@@ -1080,7 +1118,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
     try{
       String generation=store.registrationId(e);
       Bukkit.getScheduler().runTask(this,()->{
-        if(event.getBlock().getState() instanceof Sign)return;
+        if (event.isCancelled() || !loaded(event.getBlock()) || event.getBlock().getState() instanceof Sign) return;
         try{
           if(generation==null || !generation.equals(store.registrationId(e)))return;
           store.remove(e);
@@ -1097,7 +1135,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
       });
     }catch(SQLException ex){error(ex);}
   }
-  // Paper 26.3: prevent submitted edits with SignChangeEvent. Existing sign
+  // Prevent submitted edits with SignChangeEvent. Existing sign
   // interactions are cancelled below, preventing vanilla editor access.
   @EventHandler(priority=EventPriority.LOWEST) public void change(SignChangeEvent event){if(at(event.getBlock())!=null)event.setCancelled(true);}
   // A matching name is only a hint: never grant access or reconnect on name alone.
@@ -1123,8 +1161,9 @@ public final class WayBridge extends JavaPlugin implements Listener {
       player.sendMessage("§cThis warp's target is missing.");
     }
   }
-  @EventHandler(priority=EventPriority.LOWEST) public void interact(PlayerInteractEvent event){
-    if(event.getClickedBlock()==null)return;
+  @EventHandler(priority=EventPriority.HIGHEST, ignoreCancelled=true)
+  public void interact(PlayerInteractEvent event){
+    if(event.getClickedBlock()==null || event.useInteractedBlock() == org.bukkit.event.Event.Result.DENY)return;
     Block clicked=event.getClickedBlock();
     if(event.getAction()==Action.LEFT_CLICK_BLOCK){
       Player p=event.getPlayer();
@@ -1212,11 +1251,11 @@ public final class WayBridge extends JavaPlugin implements Listener {
       return;
     }
     if(event.getAction()!=Action.RIGHT_CLICK_BLOCK)return;
-    if(reconciliation.classify(e)!=SignReconciliationService.Condition.VALID)return;
+    if (!signMaterial(clicked.getType())) return;
     // Cancels editor opening, dye/glow/wax changes, and other right-click edits.
     // Applies to either hand; teleportation itself is main-hand only.
     event.setCancelled(true);
-    if(event.getHand()!=EquipmentSlot.HAND)return;
+    if(event.getHand()!=EquipmentSlot.HAND || reconciliation.classify(e)!=SignReconciliationService.Condition.VALID)return;
     if(e.kind().equals("TARGET")) {
       refreshTargetSign(e);
       showWarpTargetOptions(event.getPlayer(),e);
@@ -1483,6 +1522,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
         Block support=signSupport(event.getBlock());
         // Let vanilla detach a sign whose support has vanished. Otherwise
         // preserve the existing registered-sign protection.
+        if (support != null && !loaded(support)) return;
         if(support==null || support.getType().isAir())
           queueReconciliation(event.getBlock(),"missing support physics");
         else event.setCancelled(true);
