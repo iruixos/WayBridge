@@ -8,29 +8,23 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
-import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.logging.FileHandler;
 import java.util.logging.Formatter;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
 import net.kyori.adventure.text.Component;
-import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
-import net.kyori.adventure.title.Title;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -52,12 +46,8 @@ import org.bukkit.event.block.BlockPistonExtendEvent;
 import org.bukkit.event.block.BlockPistonRetractEvent;
 import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.entity.EntityChangeBlockEvent;
-import org.bukkit.event.entity.EntityDamageEvent;
-import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
-import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
-import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.event.world.ChunkLoadEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
@@ -80,11 +70,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
       new java.util.LinkedHashMap<>();
   private final java.util.LinkedHashMap<String, Store.Entry> pendingSignRefreshes =
       new java.util.LinkedHashMap<>();
-  private final TravelChunks travelChunks = new TravelChunks(this);
-  private final ArrivalChunkLoads arrivalChunks = new ArrivalChunkLoads();
-  private org.bukkit.plugin.Plugin travelProvider;
-  private SuperintendentTravel coordinator;
-  private boolean warnedTravelPreparation;
+  private WarpTravel travel;
   private BukkitTask refreshWorker;
   private BukkitTask diagnosticWorker;
   private Logger diagnosticLogger;
@@ -96,33 +82,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
   private Migration migration;
   private Repair repair;
   private SignReconciliationService reconciliation;
-  private final Map<UUID, PendingTeleport> pendingTeleports = new HashMap<>();
-  // A player has at most one countdown/chunk-load/teleport operation in flight.
-  // Generation tokens invalidate callbacks after disconnect, death or replacement.
-  private final Map<UUID, UUID> activeTeleports = new HashMap<>();
-  private final Map<UUID, Location> teleportOrigins = new HashMap<>();
-
-  private record Submission(UUID token, Store.Trip route, Location arrival) {}
-
-  // Only populated during the synchronous call to Player.teleport. Nested events can
-  // invalidate a trip, so the original intent must survive until that call returns.
-  private final Map<UUID, Submission> submissions = new HashMap<>();
   private final Set<String> signUpdateWarnings = new java.util.HashSet<>();
-
-  private static final class PendingTeleport {
-    final Location origin;
-    final Store.Trip route;
-    BukkitTask task;
-    int remaining;
-
-    PendingTeleport(Location origin, Store.Trip route, int remaining) {
-      this.origin = origin;
-      this.route = route;
-      this.remaining = remaining;
-    }
-  }
-
-  private final Map<UUID, Long> cooldown = new HashMap<>();
 
   private WayBridgeCommands commands;
 
@@ -175,18 +135,20 @@ public final class WayBridge extends JavaPlugin implements Listener {
       return;
     }
     initializeDiagnosticLogging();
-    getServer().getPluginManager().registerEvents(this, this);
     refreshWorker = Bukkit.getScheduler().runTaskTimer(this, this::processRefreshQueue, 1L, 1L);
     diagnosticWorker = Bukkit.getScheduler().runTaskTimer(this, this::logPerformance, 1200L, 1200L);
     migration = new Migration(this, store);
     reconciliation = new SignReconciliationService(this, store);
     repair = new Repair(this, store, reconciliation);
+    travel = new WarpTravel(this, store, reconciliation);
+    commands = new WayBridgeCommands(this, store, migration, repair, reconciliation);
+    getServer().getPluginManager().registerEvents(this, this);
+    getServer().getPluginManager().registerEvents(travel, this);
     migration.resumeJournals();
     for (World world : Bukkit.getWorlds()) {
       for (var chunk : world.getLoadedChunks())
         queueChunk(world.getUID(), chunk.getX(), chunk.getZ());
     }
-    commands = new WayBridgeCommands(this, store, migration, repair, reconciliation);
     Objects.requireNonNull(getCommand("waybridge")).setExecutor(commands);
     Objects.requireNonNull(getCommand("waybridge"))
         .setTabCompleter(new WayBridgeTabCompleter(store));
@@ -238,14 +200,8 @@ public final class WayBridge extends JavaPlugin implements Listener {
     pendingSignRefreshes.clear();
     signUpdateWarnings.clear();
     if (reconciliation != null) reconciliation.clear();
-    activeTeleports.clear();
-    teleportOrigins.clear();
-    submissions.clear();
-    for (UUID id : new ArrayList<>(pendingTeleports.keySet())) cancelCountdown(id, null);
+    if (travel != null) travel.close();
     if (commands != null) commands.clear();
-    cooldown.clear();
-    travelProvider = null;
-    coordinator = null;
     if (migration != null) migration.stop();
     if (store != null) {
       try {
@@ -359,15 +315,10 @@ public final class WayBridge extends JavaPlugin implements Listener {
     if (entry != null) pendingSignRefreshes.put(entry.position(), entry);
   }
 
-  private long teleportCooldownMillis() {
-    return java.util.concurrent.TimeUnit.SECONDS.toMillis(
-        Math.max(0L, getConfig().getLong("teleport-cooldown-seconds", 3)));
-  }
-
   private void processRefreshQueue() {
     if (Bukkit.getCurrentTick() % 1200 == 0) {
-      long now = System.currentTimeMillis(), duration = teleportCooldownMillis();
-      cooldown.values().removeIf(last -> now - last >= duration);
+      long now = System.currentTimeMillis();
+      travel.expire(now);
       commands.expire(now);
       repair.expire(now);
     }
@@ -578,7 +529,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
     if (signUpdateWarnings.add(position)) getLogger().warning(reason + " at " + position);
   }
 
-  private void effect(Location loc, String kind) {
+  void effect(Location loc, String kind) {
     effects.play(loc, kind);
   }
 
@@ -605,73 +556,12 @@ public final class WayBridge extends JavaPlugin implements Listener {
     return world != null && world.getEnvironment() == World.Environment.NETHER && feetY >= 128;
   }
 
-  private final ArrivalSearch search = new ArrivalSearch();
-
   Location safeArrival(Location sign) {
-    return search.find(
-        sign,
-        getConfig().getInt("teleport.safe-arrival.horizontal-radius", 5),
-        getConfig().getInt("teleport.safe-arrival.vertical-radius", 8));
+    return travel.safeArrival(sign);
   }
 
-  private List<ArrivalChunkLoads.Position> missingArrivalChunks(
-      Location target, TravelChunks.Trip trip) {
-    World world = target.getWorld();
-    int radius = getConfig().getInt("teleport.safe-arrival.horizontal-radius", 5);
-    return ArrivalChunkLoads.missing(
-        world.getUID(),
-        target.getBlockX(),
-        target.getBlockZ(),
-        radius,
-        trip == null ? world::isChunkLoaded : trip::rememberIfLoaded);
-  }
-
-  private CompletableFuture<Void> loadArrivalChunks(
-      World world, List<ArrivalChunkLoads.Position> missing, TravelChunks.Trip trip) {
-    return arrivalChunks.load(
-        missing,
-        position ->
-            travelChunks
-                .load(world, position.x(), position.z())
-                .exceptionally(
-                    error -> {
-                      travelChunks.warnUnavailable(position.toString(), error);
-                      return null;
-                    }),
-        position -> {
-          if (trip != null) trip.remember(position.x(), position.z());
-        });
-  }
-
-  private void prepareCountdownDestination(Player player, PendingTeleport pending) {
-    var provider = getServer().getPluginManager().getPlugin("Superintendent");
-    if (provider == null || !provider.isEnabled()) return;
-    if (pendingTeleports.get(player.getUniqueId()) != pending) return;
-    try {
-      Location target = pending.route.target().location();
-      if (target == null || netherRoof(target.getWorld(), target.getBlockY())) return;
-      var missing = missingArrivalChunks(target, null);
-      if (missing.isEmpty()) return;
-      // Read the route from SQLite only after the coordinator admits this optional trip.
-      if (travelProvider != provider) {
-        coordinator = SuperintendentTravel.bind(provider);
-        travelProvider = provider;
-      }
-      coordinator.prepare(
-          getServer().getServicesManager(),
-          () -> {
-            if (!routeUsable(player, pending.route)) return CompletableFuture.completedFuture(null);
-            return loadArrivalChunks(target.getWorld(), missing, null);
-          });
-    } catch (LinkageError
-        | ReflectiveOperationException
-        | SQLException
-        | RuntimeException failure) {
-      if (!warnedTravelPreparation) {
-        warnedTravelPreparation = true;
-        getLogger().warning("Skipping optional countdown preparation: " + failure);
-      }
-    }
+  void countdownClick(Player player) {
+    effects.click(player);
   }
 
   private void registrationMessage(Player player, Store.Entry entry, boolean created) {
@@ -1095,42 +985,6 @@ public final class WayBridge extends JavaPlugin implements Listener {
     if (at(event.getBlock()) != null) event.setCancelled(true);
   }
 
-  // A matching name is only a hint: never grant access or reconnect on name alone.
-  private void missingWarpMessage(Player player, Store.Entry warp) throws SQLException {
-    Store.Entry replacement = store.target(warp.name());
-    if (replacement != null
-        && !store.validLink(warp, replacement)
-        && replacement.owner().equals(warp.targetOwner())
-        && (warp.owner().equals(player.getUniqueId())
-            || replacement.owner().equals(player.getUniqueId())
-            || admin(player))
-        && (store.allowed(replacement, player.getUniqueId()) || admin(player))
-        && region(player, warp.location())) {
-      player.sendMessage(
-          Component.text("[WayBridge]: ", NamedTextColor.AQUA)
-              .append(Component.text("A WarpTarget named ", NamedTextColor.WHITE))
-              .append(Component.text("\"" + replacement.name() + "\"", NamedTextColor.DARK_PURPLE))
-              .append(
-                  Component.text(
-                      " is registered, but this Warp sign is not linked to it.",
-                      NamedTextColor.WHITE)));
-      player.sendMessage(
-          Component.text("[WayBridge]: ", NamedTextColor.AQUA)
-              .append(Component.text("Use ", NamedTextColor.WHITE))
-              .append(
-                  Component.text("/waybridge relink", NamedTextColor.GREEN)
-                      .clickEvent(ClickEvent.runCommand("/waybridge relink"))
-                      .hoverEvent(
-                          net.kyori.adventure.text.event.HoverEvent.showText(
-                              Component.text("Click to begin relinking"))))
-              .append(
-                  Component.text(
-                      " and left-click this sign to reconnect it.", NamedTextColor.WHITE)));
-    } else {
-      player.sendMessage("§cThis warp's target is missing.");
-    }
-  }
-
   @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
   public void interact(PlayerInteractEvent event) {
     if (event.getClickedBlock() == null
@@ -1203,326 +1057,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
       return;
     }
     if (!e.kind().equals("WARP")) return;
-    Player p = event.getPlayer();
-    if (!p.hasPermission("waybridge.use")) {
-      p.sendMessage("§cNo permission to use WayBridge.");
-      return;
-    }
-    Long last = cooldown.get(p.getUniqueId());
-    if (last != null && System.currentTimeMillis() - last < teleportCooldownMillis()) return;
-    try {
-      if (activeTeleports.containsKey(p.getUniqueId())
-          || pendingTeleports.containsKey(p.getUniqueId())
-          || submissions.containsKey(p.getUniqueId())) {
-        p.sendMessage("§eYou already have a teleport pending.");
-        return;
-      }
-      Store.Entry t = store.cachedTarget(e.name());
-      Store.Trip route = store.captureTrip(e, t);
-      if (route == null) {
-        missingWarpMessage(p, e);
-        enqueueSign(e);
-        return;
-      }
-      if (!admin(p) && !store.allowed(t, p.getUniqueId())) {
-        p.sendMessage("§cYou do not have permission to use this private WarpTarget.");
-        return;
-      }
-      if (getConfig().getBoolean("teleport.countdown.enabled", true)
-          && getConfig().getInt("teleport.countdown.seconds", 5) > 0) {
-        beginCountdown(p, route);
-      } else {
-        performTeleport(p, route);
-      }
-    } catch (SQLException ex) {
-      error(ex);
-      p.sendMessage("§cWarp lookup failed.");
-    }
-  }
-
-  private void beginCountdown(Player player, Store.Trip route) {
-    int seconds = Math.max(1, Math.min(3600, getConfig().getInt("teleport.countdown.seconds", 5)));
-    UUID id = player.getUniqueId();
-    PendingTeleport pending = new PendingTeleport(player.getLocation().clone(), route, seconds);
-    pendingTeleports.put(id, pending);
-    showCountdown(player, seconds);
-    effects.click(player);
-    if (seconds == 1) prepareCountdownDestination(player, pending);
-    pending.task =
-        Bukkit.getScheduler()
-            .runTaskTimer(
-                this,
-                () -> {
-                  if (pendingTeleports.get(id) != pending) return;
-                  if (!player.isOnline() || player.isDead()) {
-                    cancelCountdown(id, null);
-                    return;
-                  }
-                  if (getConfig().getBoolean("teleport.countdown.cancel-on-movement", true)
-                      && moved(pending.origin, player.getLocation())) {
-                    cancelCountdown(id, player, "§cTeleport cancelled: you moved.");
-                    return;
-                  }
-                  pending.remaining--;
-                  if (pending.remaining <= 0) {
-                    cancelCountdown(id, null);
-                    performTeleport(player, pending.route);
-                  } else {
-                    showCountdown(player, pending.remaining);
-                    effects.click(player);
-                    if (pending.remaining == 1) prepareCountdownDestination(player, pending);
-                  }
-                },
-                20L,
-                20L);
-  }
-
-  private boolean moved(Location original, Location current) {
-    return original.getWorld() != current.getWorld()
-        || Math.abs(original.getX() - current.getX()) > 0.05
-        || Math.abs(original.getY() - current.getY()) > 0.05
-        || Math.abs(original.getZ() - current.getZ()) > 0.05;
-  }
-
-  private void showCountdown(Player player, int seconds) {
-    if (getConfig().getBoolean("teleport.countdown.show-title", true)) {
-      player.showTitle(
-          Title.title(
-              Component.text("Teleporting...", NamedTextColor.GREEN),
-              Component.text(
-                  "Please wait " + seconds + " second" + (seconds == 1 ? "" : "s"),
-                  NamedTextColor.GRAY),
-              Title.Times.times(Duration.ZERO, Duration.ofMillis(1200), Duration.ZERO)));
-    }
-    if (getConfig().getBoolean("teleport.countdown.show-actionbar", true))
-      player.sendActionBar(
-          Component.text(
-              "Teleporting in " + seconds + " second" + (seconds == 1 ? "" : "s") + "...",
-              NamedTextColor.GREEN));
-  }
-
-  private void cancelCountdown(UUID id, Player player, String message) {
-    PendingTeleport pending = pendingTeleports.remove(id);
-    if (pending == null) return;
-    if (pending.task != null) pending.task.cancel();
-    if (player != null && player.isOnline()) {
-      if (getConfig().getBoolean("teleport.countdown.show-title", true)) player.clearTitle();
-      if (getConfig().getBoolean("teleport.countdown.show-actionbar", true))
-        player.sendActionBar(Component.empty());
-      if (message != null) player.sendMessage(message);
-    }
-  }
-
-  private void cancelCountdown(UUID id, Player player) {
-    cancelCountdown(id, player, null);
-  }
-
-  private void invalidateTeleport(UUID playerId) {
-    activeTeleports.remove(playerId);
-    teleportOrigins.remove(playerId);
-  }
-
-  private boolean currentTeleport(Player player, UUID token) {
-    return isEnabled()
-        && player.isOnline()
-        && !player.isDead()
-        && token.equals(activeTeleports.get(player.getUniqueId()));
-  }
-
-  private void failTeleport(Player player, UUID token, String message) {
-    if (!currentTeleport(player, token)) return;
-    invalidateTeleport(player.getUniqueId());
-    player.sendMessage(message);
-  }
-
-  private boolean routeUsable(Player player, Store.Trip trip) throws SQLException {
-    return store.matchesTrip(trip)
-        && !migration.holdsRender(trip.source().position())
-        && !migration.holdsRender(trip.target().position())
-        && reconciliation.classify(trip.source()) == SignReconciliationService.Condition.VALID
-        && player.hasPermission("waybridge.use")
-        && (admin(player) || store.allowed(trip.target(), player.getUniqueId()));
-  }
-
-  private void performTeleport(Player player, Store.Trip trip) {
-    if (!player.isOnline() || player.isDead()) return;
-    UUID playerId = player.getUniqueId();
-    if (activeTeleports.containsKey(playerId) || submissions.containsKey(playerId)) {
-      player.sendMessage("§eYou already have a teleport pending.");
-      return;
-    }
-    UUID token = UUID.randomUUID();
-    try {
-      if (!routeUsable(player, trip)) {
-        player.sendMessage("§cThe Warp, WarpTarget or your access has changed.");
-        return;
-      }
-      Location destination = trip.target().location();
-      if (destination == null || netherRoof(destination.getWorld(), destination.getBlockY())) {
-        player.sendMessage("§cWarpTarget unavailable.");
-        return;
-      }
-      activeTeleports.put(playerId, token);
-      teleportOrigins.put(playerId, player.getLocation().clone());
-      loadForDeparture(player, trip, destination, token, true);
-    } catch (SQLException | RuntimeException ex) {
-      invalidateTeleport(playerId);
-      error(ex);
-      player.sendMessage("§cWarp lookup failed.");
-    }
-  }
-
-  private void loadForDeparture(
-      Player player, Store.Trip trip, Location destination, UUID token, boolean recheck) {
-    var chunks = travelChunks.begin(destination.getWorld());
-    var reads =
-        loadArrivalChunks(
-            destination.getWorld(), missingArrivalChunks(destination, chunks), chunks);
-    chunks.finish(
-        reads,
-        () -> currentTeleport(player, token),
-        failure -> finishTeleport(player, trip, destination, token, recheck, failure));
-  }
-
-  private void finishTeleport(
-      Player player,
-      Store.Trip trip,
-      Location destination,
-      UUID token,
-      boolean recheck,
-      Throwable failure) {
-    if (!currentTeleport(player, token)) return;
-    UUID playerId = player.getUniqueId();
-    try {
-      if (!routeUsable(player, trip)) {
-        failTeleport(player, token, "§cThe Warp, WarpTarget or your access has changed.");
-        return;
-      }
-      Location origin = teleportOrigins.get(playerId);
-      if (origin == null
-          || (getConfig().getBoolean("teleport.countdown.cancel-on-movement", true)
-              && moved(origin, player.getLocation()))) {
-        failTeleport(player, token, "§cTeleport cancelled: you moved.");
-        return;
-      }
-      if (failure != null || !destination.isChunkLoaded()) {
-        // During a neighbouring upgrade a saved chunk can briefly appear partial.
-        if (failure == null && recheck) {
-          loadForDeparture(player, trip, destination, token, false);
-          return;
-        }
-        var target = trip.target();
-        travelChunks.warnUnavailable(
-            "WarpTarget in world "
-                + target.world()
-                + " at chunk "
-                + (target.x() >> 4)
-                + ", "
-                + (target.z() >> 4),
-            failure);
-        failTeleport(player, token, "§cCould not load the destination chunk.");
-        return;
-      }
-      if (reconciliation.classify(trip.target()) != SignReconciliationService.Condition.VALID) {
-        failTeleport(player, token, "§cThe Warp, WarpTarget or your access has changed.");
-        return;
-      }
-      Location arrival = safeArrival(destination);
-      if (arrival == null && recheck && !missingArrivalChunks(destination, null).isEmpty()) {
-        loadForDeparture(player, trip, destination, token, false);
-        return;
-      }
-      if (arrival == null || !search.stillSafe(arrival)) {
-        failTeleport(player, token, "§cNo safe arrival location was found near this WarpTarget.");
-        effect(player.getLocation(), "failure");
-        return;
-      }
-      // Candidate chunks are loaded. Commit now on the main thread so there
-      // is no second asynchronous interval after the final identity check.
-      Location departure = player.getLocation().clone();
-      boolean ok;
-      submissions.put(playerId, new Submission(token, trip, arrival.clone()));
-      try {
-        ok = player.teleport(arrival, PlayerTeleportEvent.TeleportCause.PLUGIN);
-      } finally {
-        submissions.remove(playerId);
-      }
-      if (!currentTeleport(player, token)) return;
-      invalidateTeleport(playerId);
-      if (!ok || !sameDestination(arrival, player.getLocation())) {
-        player.sendMessage("§cTeleport cancelled or redirected.");
-        return;
-      }
-      cooldown.put(playerId, System.currentTimeMillis());
-      effect(departure, "teleport-departure");
-      effect(player.getLocation(), "teleport-arrival");
-    } catch (SQLException | RuntimeException ex) {
-      getLogger().warning("Warp travel failed: " + ex.getMessage());
-      failTeleport(player, token, "§cTeleportation could not be completed.");
-    }
-  }
-
-  private boolean submitted(UUID id, Location to) {
-    Submission submission = submissions.get(id);
-    return submission != null && sameDestination(submission.arrival(), to);
-  }
-
-  // A listener can change the destination, terrain, permissions or route while
-  // Bukkit is dispatching the teleport. Reject a changed trip before Paper moves
-  // the player. Do not interfere with teleports outside our own submission.
-  @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-  public void validateDeparture(PlayerTeleportEvent event) {
-    if (submissions.isEmpty() || event.getCause() != PlayerTeleportEvent.TeleportCause.PLUGIN)
-      return;
-    Player player = event.getPlayer();
-    Submission sent = submissions.get(player.getUniqueId());
-    if (sent == null) return;
-    try {
-      if (currentTeleport(player, sent.token())
-          && sameDestination(sent.arrival(), event.getTo())
-          && routeUsable(player, sent.route())
-          && reconciliation.classify(sent.route().target())
-              == SignReconciliationService.Condition.VALID
-          && search.stillSafe(sent.arrival())) return;
-    } catch (SQLException | RuntimeException ex) {
-      getLogger().warning("Could not revalidate departure: " + ex.getMessage());
-    }
-    event.setCancelled(true);
-  }
-
-  private static boolean sameDestination(Location a, Location b) {
-    return a != null && b != null && a.getWorld() == b.getWorld() && a.distanceSquared(b) < 1.0e-8;
-  }
-
-  @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-  public void countdownMove(PlayerMoveEvent event) {
-    if (pendingTeleports.isEmpty() && activeTeleports.isEmpty()) return;
-    if (!getConfig().getBoolean("teleport.countdown.cancel-on-movement", true)) return;
-    UUID id = event.getPlayer().getUniqueId();
-    PendingTeleport pending = pendingTeleports.get(id);
-    if (pending != null && event.getTo() != null && moved(pending.origin, event.getTo()))
-      cancelCountdown(id, event.getPlayer(), "§cTeleport cancelled: you moved.");
-    Location origin = teleportOrigins.get(id);
-    if (origin != null
-        && event.getTo() != null
-        && moved(origin, event.getTo())
-        && !submitted(id, event.getTo())) {
-      invalidateTeleport(id);
-      event.getPlayer().sendMessage("§cTeleport cancelled: you moved.");
-    }
-  }
-
-  @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-  public void countdownDamage(EntityDamageEvent event) {
-    if (pendingTeleports.isEmpty() && activeTeleports.isEmpty()) return;
-    if (event.getEntity() instanceof Player player
-        && getConfig().getBoolean("teleport.countdown.cancel-on-damage", true)) {
-      cancelCountdown(player.getUniqueId(), player, "§cTeleport cancelled: you took damage.");
-      if (activeTeleports.containsKey(player.getUniqueId())) {
-        invalidateTeleport(player.getUniqueId());
-        player.sendMessage("§cTeleport cancelled: you took damage.");
-      }
-    }
+    travel.start(event.getPlayer(), e);
   }
 
   @EventHandler
@@ -1531,30 +1066,10 @@ public final class WayBridge extends JavaPlugin implements Listener {
   }
 
   @EventHandler
-  public void countdownQuit(PlayerQuitEvent event) {
-    invalidateTeleport(event.getPlayer().getUniqueId());
-    cancelCountdown(event.getPlayer().getUniqueId(), null);
-    commands.quit(event.getPlayer().getUniqueId());
-  }
-
-  @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-  public void countdownDeath(PlayerDeathEvent event) {
-    invalidateTeleport(event.getEntity().getUniqueId());
-    cancelCountdown(event.getEntity().getUniqueId(), null);
-  }
-
-  @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-  public void countdownOtherTeleport(PlayerTeleportEvent event) {
-    // Do not let a countdown complete after another plugin teleports the player.
-    if (pendingTeleports.containsKey(event.getPlayer().getUniqueId()))
-      cancelCountdown(
-          event.getPlayer().getUniqueId(),
-          event.getPlayer(),
-          "§cTeleport cancelled: your location changed.");
+  public void quit(PlayerQuitEvent event) {
     UUID id = event.getPlayer().getUniqueId();
-    if (activeTeleports.containsKey(id)
-        && !(event.getCause() == PlayerTeleportEvent.TeleportCause.PLUGIN
-            && submitted(id, event.getTo()))) invalidateTeleport(id);
+    travel.quit(id);
+    commands.quit(id);
   }
 
   @EventHandler(ignoreCancelled = true)
