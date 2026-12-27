@@ -6,14 +6,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.nio.charset.StandardCharsets;
-import java.util.Base64;
 import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.ResultSet;
-import java.sql.Statement;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -50,18 +43,17 @@ import org.bukkit.scheduler.BukkitTask;
 
 /** One migration session per server; source DB never opened for writing. */
 final class Migration {
-  private record Legacy(String name, String world, int x, int y, int z, UUID owner) {}
-  private record Candidate(String kind, String name, UUID world, int x, int y, int z, UUID owner) {
+  private record Candidate(String kind, String name, UUID world, int x, int y, int z, UUID owner,
+                           String blockData, List<String> lines, String existingTargetId) {
     Location location() { World w=Bukkit.getWorld(world);return w==null?null:new Location(w,x,y,z); }
     String key() { return world+":"+x+":"+y+":"+z; }
   }
   private record ChunkPos(UUID world, int x, int z) {}
   private final WayBridge plugin;
   private final Store store;
-  private final List<Legacy> legacy=new ArrayList<>();
-  private final Map<String,Boolean> sourcePrivacy=new HashMap<>();
-  private final Map<String,Candidate> candidates=new HashMap<>();
-  private final Set<String> names=new HashSet<>();
+  private SignWarpSource source;
+  private File scannedFile;
+  private final Map<String,Candidate> candidates = new HashMap<>();
   private final AtomicBoolean enumerationCancelled=new AtomicBoolean();
   private List<ChunkPos> queue=List.of();
   private int index;
@@ -82,7 +74,6 @@ final class Migration {
   private String sourceMessage="Not inspected";
   private int failures;
   private boolean bestEffort;
-  private final Map<String,Legacy> legacyByName=new HashMap<>();
   private static final Pattern REGION=Pattern.compile("r\\.(-?\\d+)\\.(-?\\d+)\\.mca");
   private static final PlainTextComponentSerializer PLAIN=PlainTextComponentSerializer.plainText();
 
@@ -98,25 +89,36 @@ final class Migration {
   void resumeJournals(){recovery.resume(backupRoot());}
   private Path backupRoot(){return plugin.getDataFolder().toPath().resolve("migration-backups");}
 
-  private void loadDetectionIndex(){
-    String configured=plugin.getConfig().getString("migration.signwarpx-database","plugins/SignWarpX/database/data.db");
-    File file=new File(configured);
-    if(!file.isAbsolute())file=new File(plugin.getServer().getWorldContainer(),configured);
-    if(!file.isFile())return;
-    try(Connection db=DriverManager.getConnection("jdbc:sqlite:file:"+file.getCanonicalPath().replace('\\','/')+"?mode=ro");
-        Statement statement=db.createStatement();ResultSet rows=statement.executeQuery("SELECT name,world,x,y,z FROM warps")){
-      while(rows.next()){
-        String name=rows.getString("name"),world=rows.getString("world");
-        if(name!=null&&world!=null)legacyByName.put(name.trim().toLowerCase(Locale.ROOT),new Legacy(name,world,rows.getInt("x"),rows.getInt("y"),rows.getInt("z"),null));
-      }
-    }catch(Exception ex){plugin.getLogger().warning("Legacy SignWarpX detection index unavailable: "+ex.getMessage());}
+  private File sourceFile() {
+    String configured = plugin.getConfig().getString("migration.signwarpx-database", "plugins/SignWarpX/database/data.db");
+    File file = new File(configured);
+    return file.isAbsolute() ? file : new File(plugin.getServer().getWorldContainer(), configured);
   }
-  boolean isLegacySign(Sign sign){
-    try { if(store.at(sign.getBlock().getLocation())!=null)return false; }
-    catch(SQLException ex){plugin.getLogger().warning("Unable to check sign registration during legacy detection: "+ex.getMessage());return false;}
-    return looksLegacy(sign);
+
+  private void loadDetectionIndex() {
+    File file = sourceFile();
+    if (!file.isFile()) return;
+    try {
+      source = SignWarpSource.read(file, nameLimit());
+    } catch (IOException | SQLException ex) {
+      plugin.getLogger().warning("Legacy SignWarpX detection index unavailable: " + ex.getMessage());
+    }
   }
-  private boolean matchesLegacyTargetPosition(Sign sign, Legacy record) {
+
+  private int nameLimit() {
+    return Math.clamp(plugin.getConfig().getInt("max-name-length",16), 1, 16);
+  }
+
+  private SignWarpSource.Destination legacy(String name) {
+    return source == null ? null : source.destinations().get(name.toLowerCase(Locale.ROOT));
+  }
+
+  boolean isLegacySign(Sign sign) {
+    Block b = sign.getBlock();
+    return store.cachedAt(b.getWorld().getUID(), b.getX(), b.getY(), b.getZ()) == null && looksLegacy(sign);
+  }
+
+  private boolean matchesLegacyTargetPosition(Sign sign, SignWarpSource.Destination record) {
     if(record==null)return false;
     Block b=sign.getBlock();
     return b.getWorld().getName().equals(record.world())
@@ -291,8 +293,8 @@ final class Migration {
       if(selectedProvider==null)selectedProvider=SourceProvider.SIGNWARPX;
       if(args[1].equalsIgnoreCase("scan")){
         if(scanning||enumerating){say(sender,"A scan is already running.");return;}
-        if(!readSource(sender))return;
-        candidates.clear();names.clear();scanFinished=false;reviewReady=false;applied=false;confirmUntil=0;advanceWizard();
+        candidates.clear();scanFinished=false;reviewReady=false;applied=false;confirmUntil=0;advanceWizard();
+        if (!readSource(sender)) return;
         if(args.length>=3&&args[2].equalsIgnoreCase("all")){
           if(!(sender instanceof Player p)){say(sender,"Full scan confirmation requires an in-game administrator.");return;}
           confirmer=p.getUniqueId();confirmUntil=System.currentTimeMillis()+60_000;
@@ -317,52 +319,38 @@ final class Migration {
     }
     say(sender,"Unknown migration option. Use /waybridge migrate.");
   }
-  private boolean readSource(CommandSender sender){
-    String configured=plugin.getConfig().getString("migration.signwarpx-database","plugins/SignWarpX/database/data.db");
-    File file=new File(configured);
-    if(!file.isAbsolute())file=new File(plugin.getServer().getWorldContainer(),configured);
-    legacy.clear();legacyByName.clear();sourcePrivacy.clear();bestEffort=false;failures=0;
-    if(!file.isFile()){
-      bestEffort=true;sourceMessage="Best-effort mode: SignWarpX database not available.";
-      say(sender,"SignWarpX database not found. Continuing in best-effort mode using recognizable legacy signs.");
-      say(sender,"Original ownership and custom arrival positions may not be recoverable; uncertain signs will be skipped.");
+  private boolean readSource(CommandSender sender) {
+    scannedFile = sourceFile();
+    source = null;
+    failures = 0;
+    bestEffort = Files.notExists(scannedFile.toPath());
+    if (bestEffort) {
+      sourceMessage = "SignWarpX database absent. Only identifiable signs can be imported.";
+      say(sender, sourceMessage + " Recovered targets will be private.");
       return true;
     }
-    try(Connection db=DriverManager.getConnection("jdbc:sqlite:file:"+file.getCanonicalPath().replace('\\','/')+"?mode=ro")){
-      Set<String> columns=new HashSet<>();
-      try(Statement schema=db.createStatement();ResultSet info=schema.executeQuery("PRAGMA table_info(warps)")){
-        while(info.next())columns.add(info.getString("name").toLowerCase(Locale.ROOT));
-      }
-      for(String required:List.of("name","world","x","y","z")){
-        if(!columns.contains(required)){
-          bestEffort=true;sourceMessage="Best-effort mode: incompatible SignWarpX database.";
-          say(sender,"SignWarpX database lacks '"+required+"'. Falling back to sign-based discovery.");return true;
-        }
-      }
-      String ownerColumn=columns.contains("creator_uuid")?"creator_uuid":columns.contains("creator_uid")?"creator_uid":null;
-      String query="SELECT name,world,x,y,z,"+(ownerColumn==null?"NULL":""+ownerColumn)+" AS owner_uuid,"+(columns.contains("is_private")?"is_private":"0")+" AS legacy_private FROM warps";
-      int invalid=0;
-      try(Statement statement=db.createStatement();ResultSet rows=statement.executeQuery(query)){
-        while(rows.next()){
-          String name=rows.getString("name"), world=rows.getString("world"), uid=rows.getString("owner_uuid");
-          if(name==null||name.isBlank()||name.length()>plugin.getConfig().getInt("max-name-length",16)||!name.matches("[A-Za-z0-9_ -]+")||world==null||world.isBlank()){invalid++;continue;}
-          UUID owner=null;
-          if(uid!=null)try{owner=UUID.fromString(uid);}catch(IllegalArgumentException ignored){}
-          Legacy record=new Legacy(name.trim(),world,rows.getInt("x"),rows.getInt("y"),rows.getInt("z"),owner);
-          legacy.add(record);legacyByName.putIfAbsent(name.trim().toLowerCase(Locale.ROOT),record);sourcePrivacy.put(name.trim().toLowerCase(Locale.ROOT),rows.getInt("legacy_private")!=0);
-        }
-      }
-      failures=invalid;sourceMessage=file.getAbsolutePath();
-      say(sender,"Read "+legacy.size()+" destinations from SignWarpX (read-only)."+(ownerColumn==null?" Owner UUIDs unavailable.":""));
-      if(invalid>0)say(sender,"Skipped "+invalid+" invalid database records.");
+    try {
+      source = SignWarpSource.read(scannedFile, nameLimit());
+      failures = source.skipped();
+      sourceMessage = scannedFile.getAbsolutePath();
+      say(sender, "Read " + source.destinations().size() + " destinations from SignWarpX (read-only).");
+      if (!source.hasOwners()) say(sender, "Owner UUIDs unavailable. Only cached creator identities are eligible.");
+      if (!source.hasPrivacy()) say(sender, "Privacy flags unavailable. Recovered targets will be private.");
+      if (failures > 0) say(sender, "Skipped " + failures + " invalid or ambiguous database records.");
       return true;
-    }catch(Exception ex){
-      bestEffort=true;sourceMessage="Best-effort mode: source database unreadable.";
-      legacy.clear();legacyByName.clear();
-      plugin.getLogger().warning("SignWarpX database could not be read: "+ex.getMessage());
-      say(sender,"Source database unreadable; continuing with best-effort sign discovery.");return true;
+    } catch (SQLException | IOException ex) {
+      sourceMessage = "Cannot read the configured SignWarpX database. Check its path and schema before retrying.";
+      plugin.getLogger().warning(sourceMessage + " " + ex.getMessage());
+      say(sender, sourceMessage);
+      return false;
     }
   }
+
+  private boolean sameSource() throws IOException, SQLException {
+    if (!sourceFile().equals(scannedFile)) return false;
+    return bestEffort ? Files.notExists(scannedFile.toPath()) : source.equals(SignWarpSource.read(scannedFile, nameLimit()));
+  }
+
   // This is only a classification hint. It never authorizes automatic conversion.
   boolean looksLegacy(Sign sign){
     var side=sign.getSide(Side.FRONT);
@@ -373,7 +361,7 @@ final class Migration {
     // legacy provenance from the header or destination name alone.
     if(header.equalsIgnoreCase("[WPT]") || header.equalsIgnoreCase("[WarpTarget]"))
       return third.startsWith("creator:") ||
-          matchesLegacyTargetPosition(sign,legacyByName.get(name.toLowerCase(Locale.ROOT)));
+          matchesLegacyTargetPosition(sign,legacy(name));
     if(header.equalsIgnoreCase("[WP]") || header.equalsIgnoreCase("[Warp]"))
       return third.startsWith("world:");
     return false;
@@ -381,9 +369,8 @@ final class Migration {
   private UUID resolveOwner(String creator){
     if(creator==null||creator.isBlank())return null;
     // Only use a known cached profile; never fabricate an offline-mode UUID.
-    for(OfflinePlayer player:Bukkit.getOfflinePlayers())
-      if(player.getName()!=null&&player.getName().equalsIgnoreCase(creator)&&player.hasPlayedBefore())return player.getUniqueId();
-    return null;
+    OfflinePlayer player = Bukkit.getOfflinePlayerIfCached(creator);
+    return player != null && (player.hasPlayedBefore() || player.isOnline()) ? player.getUniqueId() : null;
   }
   private void scanLoaded(CommandSender sender){
     for(World world:Bukkit.getWorlds())for(Chunk chunk:world.getLoadedChunks())inspect(chunk);
@@ -473,34 +460,45 @@ final class Migration {
     Bukkit.getScheduler().runTaskLater(plugin,this::hide,100L);
   }
   private void inspect(Chunk chunk){
-    for(org.bukkit.block.BlockState state:chunk.getTileEntities()){
-      if(!(state instanceof Sign sign)||!looksLegacy(sign))continue;
-      // [WP]/[WPT] are also native WayBridge aliases; exclude existing registrations.
-      try { if(store.at(sign.getBlock().getLocation())!=null)continue; }
-      catch(SQLException ex){plugin.getLogger().warning("Could not check registered sign during migration scan: "+ex.getMessage());failures++;continue;}
-      var side=sign.getSide(Side.FRONT);
-      String header=PLAIN.serialize(side.line(0)).trim();
-      String name=PLAIN.serialize(side.line(1)).trim();
-      if(name.isBlank()||name.length()>plugin.getConfig().getInt("max-name-length",16)||!name.matches("[A-Za-z0-9_ -]+")){failures++;continue;}
-      Legacy record=legacyByName.get(name.toLowerCase(Locale.ROOT));
-      if(!bestEffort&&record==null)continue;
-      Block block=sign.getBlock();
-      boolean target=header.equalsIgnoreCase("[WPT]")||header.equalsIgnoreCase("[WarpTarget]");
-      if(target&&record!=null){
-        if(!block.getWorld().getName().equals(record.world())||Math.abs(block.getX()-record.x())>4||Math.abs(block.getY()-record.y())>4||Math.abs(block.getZ()-record.z())>4)continue;
+    for (var state : chunk.getTileEntities(b -> WayBridge.signMaterial(b.getType()), false)) {
+      if (!(state instanceof Sign sign) || !isLegacySign(sign)) continue;
+      var side = sign.getSide(Side.FRONT);
+      String header = PLAIN.serialize(side.line(0)).trim();
+      String name = PLAIN.serialize(side.line(1)).trim();
+      if (!WayBridge.validName(name, nameLimit()) || name.isBlank()) { failures++; continue; }
+      var record = legacy(name);
+      if (!bestEffort && record == null) continue;
+      Block block = sign.getBlock();
+      boolean target = WayBridge.targetHeader(header);
+      if (target && record != null && !matchesLegacyTargetPosition(sign, record)) continue;
+      if ((target && WayBridge.netherRoof(block.getWorld(), block.getY()))
+          || plugin.unsafeRegistrationSupport(block) != null) { failures++; continue; }
+      UUID owner = record == null ? null : record.owner();
+      if (owner == null && target) {
+        String third = PLAIN.serialize(side.line(2)).trim();
+        if (third.toLowerCase(Locale.ROOT).startsWith("creator:")) owner = resolveOwner(third.substring(8).trim());
       }
-      UUID owner=record==null?null:record.owner();
-      if(owner==null&&target){
-        String third=PLAIN.serialize(side.line(2)).trim();
-        if(third.toLowerCase(Locale.ROOT).startsWith("creator:"))owner=resolveOwner(third.substring(8).trim());
+      String existingId = null;
+      Store.Entry live = store.cachedTarget(name);
+      if (!target && live != null) {
+        if (!live.owner().equals(owner)) { failures++; continue; }
+        try {
+          existingId = store.targetId(live);
+        } catch (SQLException ex) {
+          plugin.getLogger().warning("Could not verify existing legacy link: " + ex.getMessage());
+          failures++;
+          continue;
+        }
       }
-      Candidate candidate=new Candidate(target?"TARGET":"WARP",record==null?name:record.name(),block.getWorld().getUID(),block.getX(),block.getY(),block.getZ(),owner);
-      candidates.putIfAbsent(candidate.key(),candidate);
+      Candidate candidate = new Candidate(target ? "TARGET" : "WARP", record == null ? name : record.name(),
+          block.getWorld().getUID(), block.getX(), block.getY(), block.getZ(), owner, sign.getBlockData().getAsString(),
+          MigrationJournal.lines(sign), existingId);
+      candidates.putIfAbsent(candidate.key(), candidate);
     }
   }
   private String summary(){
     long targets=candidates.values().stream().filter(c->c.kind().equals("TARGET")).count();
-    return (bestEffort?"Best-effort scan":legacy.size()+" source destinations")+"; "+targets+" targets and "+(candidates.size()-targets)+" connecting signs discovered; "+failures+" warnings.";
+    return (bestEffort?"Best-effort scan":(source == null ? 0 : source.destinations().size())+" source destinations")+"; "+targets+" targets and "+(candidates.size()-targets)+" connecting signs discovered; "+failures+" warnings.";
   }
   private void status(CommandSender sender){
     say(sender,sourceMessage);say(sender,summary());
@@ -554,13 +552,19 @@ final class Migration {
   void stop(){recovery.stop();scanGeneration++;enumerationCancelled.set(true);scanning=false;enumerating=false;if(ticker!=null)ticker.cancel();hide();}
   private record Destination(String name,UUID owner,UUID world,String id,boolean privacy) {}
   private void apply(CommandSender sender){
-    if(!scanFinished||scanning||enumerating||candidates.isEmpty()){say(sender,"Complete discovery first.");return;}
+    if (candidates.isEmpty()) { say(sender,"No eligible signs were found. Review warnings and scan again."); return; }
     try{
       if(recovery.hasPending()||!recovery.pending(backupRoot()).isEmpty()){
         say(sender,"Finish the interrupted migration or rollback before starting another.");return;
       }
     }catch(IOException ex){say(sender,"Cannot inspect existing migration journals: "+ex.getMessage());return;}
     if(plugin.getServer().getPluginManager().isPluginEnabled("SignWarpX")){say(sender,"Disable SignWarpX before importing.");return;}
+    try {
+      if (!sameSource()) { say(sender, "Source changed since discovery. Scan again before applying."); return; }
+    } catch (SQLException | IOException ex) {
+      say(sender, "Unable to recheck the SignWarpX source. Review the database and rescan.");
+      return;
+    }
     List<Candidate> ordered=new ArrayList<>(candidates.values());
     ordered.sort(Comparator.comparing((Candidate c)->!c.kind().equals("TARGET"))
       .thenComparing(Candidate::world).thenComparingInt(c->c.x()>>4).thenComparingInt(c->c.z()>>4).thenComparing(Candidate::key));
@@ -584,7 +588,7 @@ final class Migration {
       if(c.kind().equals("TARGET")){
         if(c.owner()==null||destinations.containsKey(key)){say(sender,"Ambiguous or ownerless target: "+c.name());return;}
         destinations.put(key,new Destination(c.name(),c.owner(),c.world(),UUID.randomUUID().toString(),
-            bestEffort||sourcePrivacy.getOrDefault(key,false)));
+            bestEffort || source.destinations().get(key).restricted()));
       }else linkCounts.merge(key,1,Integer::sum);
     }
     List<MigrationJournal.Member> rows=new ArrayList<>();
@@ -596,7 +600,9 @@ final class Migration {
       if(loc==null||!loc.isChunkLoaded()||!(loc.getBlock().getState() instanceof Sign sign)||!looksLegacy(sign))
         throw new IOException("Candidate sign changed at "+c.key());
       String header=PLAIN.serialize(sign.getSide(Side.FRONT).line(0)).trim();
-      if(!WayBridge.matchesHeader(header,c.kind())||!PLAIN.serialize(sign.getSide(Side.FRONT).line(1)).trim().equalsIgnoreCase(c.name())||store.at(loc)!=null)
+      if (!c.lines().equals(MigrationJournal.lines(sign)) || !c.blockData().equals(sign.getBlockData().getAsString())
+          || plugin.unsafeRegistrationSupport(loc.getBlock()) != null
+          || !WayBridge.validName(c.name(), nameLimit()) || !WayBridge.matchesHeader(header,c.kind())||!PLAIN.serialize(sign.getSide(Side.FRONT).line(1)).trim().equalsIgnoreCase(c.name())||store.at(loc)!=null)
         throw new IOException("Candidate no longer matches at "+c.key());
       boolean target=c.kind().equals("TARGET");
       if(target){
@@ -606,7 +612,9 @@ final class Migration {
       Destination d=destinations.get(key);
       if(d==null){
         Store.Entry live=store.target(c.name());
-        if(live==null)throw new IOException("Destination missing for "+c.name());
+        if (live == null || !live.owner().equals(c.owner()) || c.existingTargetId() == null
+            || !c.existingTargetId().equals(store.targetId(live)))
+          throw new IOException("Missing or changed destination for " + c.name());
         d=new Destination(live.name(),live.owner(),live.world(),store.targetId(live),store.isPrivate(live));
         destinations.put(key,d);
       }
@@ -616,7 +624,7 @@ final class Migration {
       String displayHeader=(header.equalsIgnoreCase("[WP]")||header.equalsIgnoreCase("[WPT]"))?header:target?"[WarpTarget]":"[Warp]";
       var front=MigrationJournal.renderFront(displayHeader,c.name(),java.util.Objects.requireNonNullElse(owner.getName(),"Unknown"),
           target,count,!target||count>0,d.privacy(),world==null?"World unavailable":world.getName());
-      List<String> before=MigrationJournal.lines(sign);
+      List<String> before=c.lines();
       List<String> after=new ArrayList<>(before);
       for(int i=0;i<4;i++)after.set(i,GsonComponentSerializer.gson().serialize(front.get(i)));
       Store.Entry e=new Store.Entry(c.kind(),c.name(),d.owner(),c.world(),c.x(),c.y(),c.z(),target?null:d.owner());
@@ -625,11 +633,12 @@ final class Migration {
       recovery.endPlanning();
       Path dir=backupRoot().resolve(Long.toString(Instant.now().toEpochMilli()));
       try{
+        if (!sameSource()) throw new IOException("SignWarpX source changed during preflight. Rescan before importing.");
         Files.createDirectories(backupRoot()); Files.createDirectory(dir);
         store.backup(dir.resolve("waybridge-before.db").toFile());
         MigrationJournal.save(dir,rows);
         recovery.process(dir,false,false,sender,()->{
-          applied=true;advanceWizard();
+          applied=true;scanFinished=false;reviewReady=false;candidates.clear();advanceWizard();
           say(sender,"Migration complete: "+rows.size()+" signs. Recovery session "+dir.getFileName()+".");wizard(sender);
         },ex->{
           plugin.getLogger().warning("Migration paused for "+dir.getFileName()+": "+ex.getMessage());

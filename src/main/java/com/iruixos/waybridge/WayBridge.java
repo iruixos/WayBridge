@@ -165,6 +165,9 @@ public final class WayBridge extends JavaPlugin implements Listener {
     }catch(SQLException ex){error(ex);reservationMessage(sender,"Unable to inspect or update the reservation; check server logs.");}
   }
 
+  static boolean validName(String name, int max) {
+    return name.length() <= max && NAME.matcher(name).matches();
+  }
   private static final Pattern NAME=Pattern.compile("[A-Za-z0-9_ -]{1,16}");
   private org.bukkit.configuration.file.YamlConfiguration settings = new org.bukkit.configuration.file.YamlConfiguration();
   private TravelEffects effects;
@@ -587,7 +590,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
   static boolean matchesHeader(String header, String kind) {
     return kind.equals("TARGET") ? targetHeader(header) : warpHeader(header);
   }
-  private static boolean signMaterial(Material material) {
+  static boolean signMaterial(Material material) {
     String name=material.name();
     return name.endsWith("_SIGN")||name.endsWith("_HANGING_SIGN");
   }
@@ -750,7 +753,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
     Block b = event.getBlock();
     String name = lines.get(1).trim();
     int max = Math.clamp(getConfig().getInt("max-name-length", 16), 1, 16);
-    if (!NAME.matcher(name).matches() || name.length() > max) {
+    if (!validName(name, max)) {
       p.sendMessage("§cInvalid name. Use up to " + max + " letters, digits, spaces, _ or -.");
       return;
     }
