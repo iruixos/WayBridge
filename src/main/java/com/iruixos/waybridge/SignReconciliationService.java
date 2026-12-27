@@ -3,12 +3,10 @@ package com.iruixos.waybridge;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
@@ -38,7 +36,6 @@ final class SignReconciliationService {
   private final WayBridge plugin;
   private final Store store;
   private final Map<String, Pending> pending = new HashMap<>();
-  private final Set<String> reportedMissing = new HashSet<>();
 
   SignReconciliationService(WayBridge plugin, Store store) {
     this.plugin = plugin;
@@ -47,7 +44,6 @@ final class SignReconciliationService {
 
   void clear() {
     pending.clear();
-    reportedMissing.clear();
   }
 
   Condition classify(Store.Entry entry) {
@@ -56,18 +52,17 @@ final class SignReconciliationService {
       return Condition.UNAVAILABLE;
     Block block = world.getBlockAt(entry.x(), entry.y(), entry.z());
     if (!(block.getState() instanceof Sign sign)) return Condition.MISSING;
-    String header =
-        PlainTextComponentSerializer.plainText()
-            .serialize(sign.getSide(Side.FRONT).line(0))
-            .trim()
-            .toLowerCase(Locale.ROOT);
-    String name =
-        PlainTextComponentSerializer.plainText().serialize(sign.getSide(Side.FRONT).line(1)).trim();
-    boolean kindOk =
-        "TARGET".equals(entry.kind())
-            ? header.equals("[warptarget]") || header.equals("[wpt]")
-            : header.equals("[warp]") || header.equals("[wp]");
-    return kindOk && name.equalsIgnoreCase(entry.name()) ? Condition.VALID : Condition.CONFLICT;
+    return matchingHeader(entry, sign) == null ? Condition.CONFLICT : Condition.VALID;
+  }
+
+  static String matchingHeader(Store.Entry entry, Sign sign) {
+    var front = sign.getSide(Side.FRONT);
+    var plain = PlainTextComponentSerializer.plainText();
+    String header = plain.serialize(front.line(0)).trim();
+    return WayBridge.matchesHeader(header, entry.kind())
+            && plain.serialize(front.line(1)).trim().equalsIgnoreCase(entry.name())
+        ? header
+        : null;
   }
 
   /** Schedule a delayed post-physics check; do not change the event outcome. */
@@ -153,7 +148,6 @@ final class SignReconciliationService {
         || !Objects.equals(expectedId, store.cleanupIdentity(current))
         || classify(current) != Condition.MISSING) return false;
     store.remove(current);
-    reportedMissing.remove(snapshot.position());
     plugin.removed(current);
     if (reason != null) logEnvironmentalCleanup(current, world, reason);
     return true;
@@ -196,29 +190,6 @@ final class SignReconciliationService {
       Pending request = pending.get(key);
       if (request != null)
         Bukkit.getScheduler().runTaskLater(plugin, () -> checkPending(key, request), 2L);
-    }
-  }
-
-  /** Passive chunk inspection never removes registrations automatically. */
-  void inspectLoadedChunk(List<Store.Entry> entries) {
-    for (Store.Entry entry : entries) {
-      Condition state = classify(entry);
-      if (state == Condition.MISSING && reportedMissing.add(entry.position()))
-        plugin
-            .getLogger()
-            .warning(
-                "Missing registered "
-                    + entry.kind()
-                    + " sign: Warp: \""
-                    + entry.name()
-                    + "\" | Location: "
-                    + entry.x()
-                    + ", "
-                    + entry.y()
-                    + ", "
-                    + entry.z()
-                    + " | Use /waybridge repair scan to review (no automatic deletion).");
-      else if (state == Condition.VALID) reportedMissing.remove(entry.position());
     }
   }
 

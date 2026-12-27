@@ -125,7 +125,6 @@ final class Store implements AutoCloseable {
       s.execute(
           "CREATE UNIQUE INDEX IF NOT EXISTS unique_targets ON signs(name) WHERE kind='TARGET'");
       s.execute("CREATE INDEX IF NOT EXISTS linked_warps ON signs(name, target_owner)");
-      s.execute("CREATE INDEX IF NOT EXISTS signs_by_chunk ON signs(world, x, z)");
       s.execute(
           "CREATE TABLE IF NOT EXISTS target_access (target_id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE, owner TEXT NOT NULL, private INTEGER NOT NULL DEFAULT 0)");
       s.execute(
@@ -416,16 +415,8 @@ final class Store implements AutoCloseable {
 
   record PageRow(long cursor, Entry entry, String targetId) {}
 
-  List<PageRow> chunkPage(UUID world, int cx, int cz, long cursor, int limit) throws SQLException {
-    return page(
-        "SELECT rowid,* FROM signs WHERE world=? AND x>=? AND x<? AND z>=? AND z<? AND rowid>? ORDER BY rowid LIMIT ?",
-        world.toString(),
-        cx * 16,
-        cx * 16 + 16,
-        cz * 16,
-        cz * 16 + 16,
-        cursor,
-        limit);
+  List<Entry> chunkPage(UUID world, int cx, int cz, Entry after, int limit) {
+    return signAreas.page(world, cx, cz, after, limit);
   }
 
   List<PageRow> linkPage(String name, UUID owner, long cursor, int limit) throws SQLException {

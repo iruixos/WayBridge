@@ -1,18 +1,27 @@
 package com.iruixos.waybridge;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
-import java.util.Set;
+import java.util.NavigableSet;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
 import org.bukkit.util.BoundingBox;
 
 /** Main-thread index of committed registrations. Range views visit only populated chunks. */
 final class SignAreas {
-  private final Map<UUID, NavigableMap<Integer, NavigableMap<Integer, Set<Store.Entry>>>> worlds =
-      new HashMap<>();
+  // A block position is unique in a chunk. The cursor stays valid even if the
+  // preceding sign is removed between ticks. No live iterators escape this class.
+  private static final Comparator<Store.Entry> BY_POSITION =
+      Comparator.comparingInt(Store.Entry::y)
+          .thenComparingInt(Store.Entry::x)
+          .thenComparingInt(Store.Entry::z);
+  private final Map<UUID, NavigableMap<Integer, NavigableMap<Integer, NavigableSet<Store.Entry>>>>
+      worlds = new HashMap<>();
 
   void update(Store.Entry sign, boolean add) {
     int cx = sign.x() >> 4, cz = sign.z() >> 4;
@@ -20,7 +29,7 @@ final class SignAreas {
       worlds
           .computeIfAbsent(sign.world(), k -> new TreeMap<>())
           .computeIfAbsent(cx, k -> new TreeMap<>())
-          .computeIfAbsent(cz, k -> new HashSet<>())
+          .computeIfAbsent(cz, k -> new TreeSet<>(BY_POSITION))
           .add(sign);
       return;
     }
@@ -33,10 +42,25 @@ final class SignAreas {
     if (columns.isEmpty()) worlds.remove(sign.world());
   }
 
-  boolean hasSigns(UUID world, int cx, int cz) {
+  private NavigableSet<Store.Entry> chunkSigns(UUID world, int cx, int cz) {
     var columns = worlds.get(world);
     var rows = columns == null ? null : columns.get(cx);
-    return rows != null && rows.containsKey(cz);
+    return rows == null ? null : rows.get(cz);
+  }
+
+  boolean hasSigns(UUID world, int cx, int cz) {
+    return chunkSigns(world, cx, cz) != null;
+  }
+
+  List<Store.Entry> page(UUID world, int cx, int cz, Store.Entry after, int limit) {
+    var entries = chunkSigns(world, cx, cz);
+    if (entries == null || limit <= 0) return List.of();
+    var result = new ArrayList<Store.Entry>(Math.min(limit, entries.size()));
+    for (var entry : after == null ? entries : entries.tailSet(after, false)) {
+      result.add(entry);
+      if (result.size() == limit) break;
+    }
+    return result;
   }
 
   boolean overlaps(UUID world, BoundingBox box) {

@@ -15,7 +15,6 @@ import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.block.Block;
-import org.bukkit.block.Sign;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -319,15 +318,7 @@ final class WayBridgeCommands implements CommandExecutor {
           p.sendMessage("§cRegion protection prevents relinking here.");
           return;
         }
-        if (!(clicked.getState() instanceof Sign physical)) {
-          p.sendMessage("§cThe registered Warp sign no longer exists.");
-          return;
-        }
-        var plain =
-            net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText();
-        var front = physical.getSide(org.bukkit.block.sign.Side.FRONT);
-        if (!WayBridge.warpHeader(plain.serialize(front.line(0)).trim())
-            || !plain.serialize(front.line(1)).trim().equalsIgnoreCase(warp.name())) {
+        if (reconciliation.classify(warp) != SignReconciliationService.Condition.VALID) {
           p.sendMessage("§cThe sign no longer matches its registration.");
           return;
         }

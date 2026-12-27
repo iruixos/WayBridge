@@ -59,7 +59,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
   // The pending keys are deduplicated so repeated chunk load notifications cannot flood the queue.
   private record ChunkKey(UUID world, int x, int z) {}
 
-  private final java.util.LinkedHashMap<ChunkKey, Long> pendingRefreshChunks =
+  private final java.util.LinkedHashMap<ChunkKey, Store.Entry> pendingRefreshChunks =
       new java.util.LinkedHashMap<>();
 
   private record NetworkKey(String name, UUID owner) {}
@@ -340,18 +340,11 @@ public final class WayBridge extends JavaPlugin implements Listener {
       if (world == null || !world.isChunkLoaded(key.x(), key.z())) continue;
       long start = System.nanoTime();
       int pageSize = Math.min(signBudget, limit - pendingSignRefreshes.size());
-      try {
-        var page = store.chunkPage(key.world(), key.x(), key.z(), next.getValue(), pageSize);
-        for (var row : page) enqueueSign(row.entry());
-        if (reconciliation != null)
-          reconciliation.inspectLoadedChunk(page.stream().map(Store.PageRow::entry).toList());
-        if (page.size() == pageSize) pendingRefreshChunks.put(key, page.getLast().cursor());
-      } catch (SQLException ex) {
-        error(ex);
-      } finally {
-        chunkLookupNanos += System.nanoTime() - start;
-        chunkLookups++;
-      }
+      var page = store.chunkPage(key.world(), key.x(), key.z(), next.getValue(), pageSize);
+      page.forEach(this::enqueueSign);
+      if (page.size() == pageSize) pendingRefreshChunks.put(key, page.getLast());
+      chunkLookupNanos += System.nanoTime() - start;
+      chunkLookups++;
     }
     if (!dirtyNetworks.isEmpty() && pendingSignRefreshes.size() < limit) {
       var next = dirtyNetworks.pollFirstEntry();
@@ -432,7 +425,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
       diagnosticLogger.info(
           String.format(
               java.util.Locale.ROOT,
-              "Perf (60s): chunk queries=%d (%.2f ms total), sign refreshes=%d (%.2f ms total, %d unchanged), physics queries=%d (%.2f ms total); queued chunks=%d, signs=%d",
+              "Perf (60s): chunk pages=%d (%.2f ms total), sign refreshes=%d (%.2f ms total, %d unchanged), physics queries=%d (%.2f ms total); queued chunks=%d, signs=%d",
               chunkLookups,
               chunkLookupNanos / 1_000_000.0,
               signRefreshes,
@@ -472,21 +465,22 @@ public final class WayBridge extends JavaPlugin implements Listener {
     e = current;
     Location loc = e.location();
     if (loc == null || !loc.isChunkLoaded()) return;
-    if (mamProtected(loc.getBlock())) return;
-    if (!(loc.getBlock().getState() instanceof Sign sign)) {
-      warnSignUpdate(e.position(), "Registered sign block is missing; cannot refresh");
+    Block block = loc.getBlock();
+    if (mamProtected(block)) return;
+    if (!(block.getState() instanceof Sign sign)) {
+      warnSignUpdate(
+          e.position(),
+          "Missing registered "
+              + e.kind()
+              + " sign for "
+              + e.name()
+              + ". Use /waybridge repair scan to review");
       return;
     }
-    // Never rewrite an unrelated replacement sign at a stale registered location.
-    String currentHeader =
-        net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText()
-            .serialize(sign.getSide(org.bukkit.block.sign.Side.FRONT).line(0))
-            .trim();
-    String currentName =
-        net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText()
-            .serialize(sign.getSide(org.bukkit.block.sign.Side.FRONT).line(1))
-            .trim();
-    if (!matchesHeader(currentHeader, e.kind()) || !currentName.equalsIgnoreCase(e.name())) {
+    // Audit the same snapshot we render. Missing or conflicting blocks are never
+    // overwritten or silently deregistered during a passive chunk refresh.
+    String currentHeader = SignReconciliationService.matchingHeader(e, sign);
+    if (currentHeader == null) {
       warnSignUpdate(
           e.position(), "Registered sign differs from world block; refusing to rewrite it");
       return;
@@ -512,7 +506,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
               privateTarget,
               destinationWorld == null ? "World unavailable" : destinationWorld.getName());
       for (int i = 0; i < 4; i++) side.line(i, lines.get(i));
-      if (before.equals(List.of(side.line(0), side.line(1), side.line(2), side.line(3)))) {
+      if (before.equals(side.lines())) {
         skippedSignUpdates++;
         signUpdateWarnings.remove(e.position());
         return;
@@ -993,7 +987,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
 
   private void queueChunk(UUID world, int x, int z) {
     // Recorded at commit time. Terrain without registrations needs no SQLite page.
-    if (store.hasSigns(world, x, z)) pendingRefreshChunks.put(new ChunkKey(world, x, z), 0L);
+    if (store.hasSigns(world, x, z)) pendingRefreshChunks.put(new ChunkKey(world, x, z), null);
   }
 
   @EventHandler
