@@ -71,6 +71,16 @@ final class MigrationRecovery {
     if(loc==null||!loc.isChunkLoaded()||!(loc.getBlock().getState() instanceof Sign sign)||
         !sign.getBlockData().getAsString().equals(m.blockData()))
       throw new IOException("Original sign block missing or replaced at "+expected.position());
+    if (!undo && (expected.kind().equals("TARGET") && WayBridge.netherRoof(loc.getWorld(), expected.y())
+        || plugin.unsafeRegistrationSupport(loc.getBlock()) != null)) {
+      throw new IOException("Unsafe migration position at " + expected.position());
+    }
+    if (!undo && expected.kind().equals("WARP")) {
+      Store.Entry live = store.target(expected.name());
+      if (live != null && (!live.owner().equals(expected.targetOwner()) || !m.targetId().equals(store.targetId(live))
+          || store.isPrivate(live) != m.privateTarget()))
+        throw new IOException("Migration destination changed at " + expected.position());
+    }
     Store.Entry current=store.at(loc);
     if(current!=null){
       if(!current.equals(expected)||!m.id().equals(store.registrationId(current))||!m.targetId().equals(store.targetId(current)))
@@ -133,7 +143,7 @@ final class MigrationRecovery {
       if(marked(dir,RESTORED))throw new IOException("Migration already rolled back");
       if(!undo&&marked(dir,UNDO))throw new IOException("Use the rollback wizard to resume this session");
       List<Member> rows=new ArrayList<>(read(dir));
-      if(undo)rows.sort(Comparator.comparing(m->m.entry().kind().equals("TARGET")));
+      rows.sort(Comparator.comparing(m -> m.entry().kind().equals("TARGET") == undo));
       Set<String> ownedIds=new HashSet<>();
       for(Member m:rows){ownedIds.add(m.id());reserved.add(m.entry().position());}
       busy=true;
@@ -192,9 +202,16 @@ final class MigrationRecovery {
   }
   void resume(Path root){
     try{
-      List<Path> pending=pending(root);
-      for(Path p:pending)reserve(read(p));
-      if(!pending.isEmpty())Bukkit.getScheduler().runTask(plugin,()->resumeNext(pending,0));
+      List<Path> jobs = new ArrayList<>();
+      for (Path p : pending(root)) {
+        try {
+          reserve(read(p));
+          jobs.add(p);
+        } catch (IOException invalid) {
+          plugin.getLogger().severe("Recovery paused for " + p.getFileName() + ": " + invalid.getMessage());
+        }
+      }
+      if (!jobs.isEmpty()) Bukkit.getScheduler().runTask(plugin, () -> resumeNext(jobs,0));
     }catch(IOException ex){plugin.getLogger().severe("Cannot read migration recovery journal: "+ex.getMessage());}
   }
   private void resumeNext(List<Path> jobs,int n){

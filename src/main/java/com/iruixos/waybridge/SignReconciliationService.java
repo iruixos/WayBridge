@@ -96,7 +96,7 @@ final class SignReconciliationService {
 
   /** A confirmed missing sign is removable only while its registration is unchanged. */
   boolean cleanupIfMissing(Store.Entry snapshot, String expectedId, String reason) throws SQLException {
-    if(classify(snapshot)!=Condition.MISSING)return false;
+    if (expectedId == null || plugin.heldForMigration(snapshot) || classify(snapshot) != Condition.MISSING) return false;
     World world=Bukkit.getWorld(snapshot.world());
     if(world==null)return false;
     Store.Entry current=store.at(world.getBlockAt(snapshot.x(),snapshot.y(),snapshot.z()).getLocation());

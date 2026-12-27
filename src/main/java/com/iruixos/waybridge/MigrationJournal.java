@@ -31,13 +31,22 @@ final class MigrationJournal {
   record Member(Store.Entry entry, String id, String targetId, boolean privateTarget, String blockData,
                 List<String> original, List<String> converted) {
     Member {
-      UUID.fromString(id);
-      UUID.fromString(targetId);
+      identifier(id);
+      identifier(targetId);
       if (!Set.of("TARGET","WARP").contains(entry.kind()) || original.size()!=8 || converted.size()!=8)
         throw new IllegalArgumentException("Invalid migration member");
+      if (entry.name().isBlank() || !WayBridge.validName(entry.name(), 16) || blockData.isBlank()
+          || ("TARGET".equals(entry.kind()) ? entry.targetOwner() != null : !entry.owner().equals(entry.targetOwner())))
+        throw new IllegalArgumentException("Invalid migration ownership or sign");
       original=List.copyOf(original);
       converted=List.copyOf(converted);
     }
+  }
+
+  private static UUID identifier(String text) {
+    UUID value = UUID.fromString(text);
+    if (!value.toString().equalsIgnoreCase(text)) throw new IllegalArgumentException("Non-canonical identity");
+    return value;
   }
 
   static List<Component> renderFront(String header,String name,String owner,boolean target,int links,
@@ -88,19 +97,33 @@ final class MigrationJournal {
         !rows.getLast().equals("COMPLETE\t"+(rows.size()-2))) throw new IOException("Incomplete migration plan in "+folder);
     List<Member> members=new ArrayList<>();
     Set<String> ids=new HashSet<>(),positions=new HashSet<>();
+    var targetNames = new java.util.HashMap<String, Member>();
+    var targetIds = new HashSet<String>();
     try{
       for(int n=1;n<rows.size()-1;n++) {
         List<String> f=java.util.Arrays.stream(rows.get(n).split("\t",-1))
             .map(s->new String(Base64.getDecoder().decode(s),StandardCharsets.UTF_8)).toList();
         if(f.size()!=27 || !Set.of("false","true").contains(f.get(9)))throw new IllegalArgumentException("Invalid fields");
-        UUID owner=UUID.fromString(f.get(2));
-        Store.Entry e=new Store.Entry(f.get(0),f.get(1),owner,UUID.fromString(f.get(3)),
+        UUID owner=identifier(f.get(2));
+        Store.Entry e=new Store.Entry(f.get(0),f.get(1),owner,identifier(f.get(3)),
             Integer.parseInt(f.get(4)),Integer.parseInt(f.get(5)),Integer.parseInt(f.get(6)),f.get(0).equals("TARGET")?null:owner);
         Member m=new Member(e,f.get(7),f.get(8),Boolean.parseBoolean(f.get(9)),f.get(10),f.subList(11,19),f.subList(19,27));
         if(!ids.add(m.id())||!positions.add(e.position()))throw new IllegalArgumentException("Duplicate member");
+        if (e.kind().equals("TARGET") && (!targetIds.add(m.targetId())
+            || targetNames.putIfAbsent(e.name().toLowerCase(java.util.Locale.ROOT), m) != null))
+          throw new IllegalArgumentException("Ambiguous target in migration plan");
+        // A malformed text component must be detected before any registration is changed.
+        for (String line : m.original()) GsonComponentSerializer.gson().deserialize(line);
+        for (String line : m.converted()) GsonComponentSerializer.gson().deserialize(line);
         members.add(m);
       }
-    }catch(IllegalArgumentException ex){throw new IOException("Invalid migration plan in "+folder,ex);}
+      for (Member m : members) {
+        Member target = targetNames.get(m.entry().name().toLowerCase(java.util.Locale.ROOT));
+        if (target != null && (!m.targetId().equals(target.targetId()) || !m.entry().owner().equals(target.entry().owner())
+            || m.privateTarget() != target.privateTarget()))
+          throw new IllegalArgumentException("Inconsistent migration link");
+      }
+    } catch (RuntimeException ex) { throw new IOException("Invalid migration plan in "+folder,ex); }
     return List.copyOf(members);
   }
 

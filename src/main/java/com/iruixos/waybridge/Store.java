@@ -110,7 +110,14 @@ final class Store implements AutoCloseable {
       // Only the original, pre-identity schema is allowed to infer a link by name.
       // A null link in a newer database is an orphan, including after a restart.
       if (!hasId) {
-        s.execute("UPDATE signs SET target_id=lower(hex(randomblob(16))) WHERE kind='TARGET'");
+        try (var rows = s.executeQuery("SELECT rowid FROM signs WHERE kind='TARGET'");
+             var update = db.prepareStatement("UPDATE signs SET target_id=? WHERE rowid=?")) {
+          while (rows.next()) {
+            update.setString(1, UUID.randomUUID().toString());
+            update.setLong(2, rows.getLong(1));
+            update.executeUpdate();
+          }
+        }
         s.execute("""
             INSERT INTO target_access(target_id,name,owner,private)
               SELECT target_id,name,owner,0 FROM signs WHERE kind='TARGET'

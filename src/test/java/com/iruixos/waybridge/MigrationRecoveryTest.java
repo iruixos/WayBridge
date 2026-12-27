@@ -60,4 +60,31 @@ public final class MigrationRecoveryTest {
     Files.writeString(dir.resolve(MigrationJournal.PLAN),"# WayBridge migration plan v2\n");
     assertThrows(IOException.class,()->MigrationJournal.read(dir));
   }
+  @Test public void rejectsMalformedIdentityAndMismatchedLinkBeforeRecovery() throws Exception {
+    var owner = UUID.randomUUID();
+    var world = UUID.randomUUID();
+    var target = new Store.Entry("TARGET","Station",owner,world,0,65,0,null);
+    var warp = new Store.Entry("WARP","Station",owner,world,3,65,0,owner);
+    var lines = java.util.Collections.nCopies(8,"{\"text\":\"ok\"}");
+    var id = UUID.randomUUID().toString();
+    var network = UUID.randomUUID().toString();
+    String data = "minecraft:oak_sign[rotation=0,waterlogged=false]";
+    assertThrows(IllegalArgumentException.class, () -> new MigrationJournal.Member(target, "1-2-3-4-5",
+        network, true, data, lines, lines));
+    var a = new MigrationJournal.Member(target, id, network, true, data, lines, lines);
+    var b = new MigrationJournal.Member(warp, UUID.randomUUID().toString(), network, false, data, lines, lines);
+    Path dir = temp.newFolder("mixed").toPath();
+    MigrationJournal.save(dir,List.of(a,b));
+    assertThrows(IOException.class, () -> MigrationJournal.read(dir));
+  }
+
+  @Test public void invalidTextDoesNotAuthorizeAnyWrites() throws Exception {
+    var target = new Store.Entry("TARGET","Station",UUID.randomUUID(),UUID.randomUUID(),0,65,0,null);
+    var lines = java.util.Collections.nCopies(8,"{");
+    var bad = new MigrationJournal.Member(target, UUID.randomUUID().toString(), UUID.randomUUID().toString(),
+        true, "minecraft:oak_sign", lines, lines);
+    Path dir = temp.newFolder("corrupt-text").toPath();
+    MigrationJournal.save(dir,List.of(bad));
+    assertThrows(IOException.class, () -> MigrationJournal.read(dir));
+  }
 }

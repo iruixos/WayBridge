@@ -37,7 +37,10 @@ final class Rollback {
   private final WayBridge plugin;
   private final Store store;
   private String selected;
-  private UUID actor;
+  private String actor;
+  private static String actor(CommandSender sender) {
+    return sender instanceof Player p ? p.getUniqueId().toString() : "console:" + sender.getName();
+  }
   private UUID nonce;
   private long expires;
   private boolean reviewed;
@@ -64,8 +67,9 @@ final class Rollback {
       try{
         List<String> json=new ArrayList<>();
         for(int i=2;i<10;i++)json.add(new String(Base64.getDecoder().decode(fields[i]),StandardCharsets.UTF_8));
+        for (String component : json) GsonComponentSerializer.gson().deserialize(component);
         out.add(new Snapshot(fields[0],UUID.fromString(pos[0]),Integer.parseInt(pos[1]),Integer.parseInt(pos[2]),Integer.parseInt(pos[3]),fields[1],json));
-      }catch(IllegalArgumentException ex){throw new IOException("Invalid manifest entry at line "+(n+1),ex);}
+      }catch(RuntimeException ex){throw new IOException("Invalid manifest entry at line "+(n+1),ex);}
     }
     if(!lines.get(lines.size()-1).equals("COMPLETE\t"+out.size()))throw new IOException("Incomplete manifest; manual recovery required");
     return out;
@@ -81,6 +85,8 @@ final class Rollback {
         List<String> values=new ArrayList<>();
         try{for(int i=2;i<10;i++)values.add(new String(Base64.getDecoder().decode(parts[i]),StandardCharsets.UTF_8));}
         catch(IllegalArgumentException ex){throw new IOException("Corrupt original sign data",ex);}
+        try { for (String component : values) GsonComponentSerializer.gson().deserialize(component); }
+        catch (RuntimeException ex) { throw new IOException("Invalid original sign component",ex); }
         if(originals.putIfAbsent(parts[0],values)!=null)throw new IOException("Duplicate journal entry");
       }else if(parts.length==2&&parts[1].equals("APPLIED"))applied.add(parts[0]);
     }
@@ -121,6 +127,8 @@ final class Rollback {
     }
     for(LegacyMember m:entries)if(m.entry()!=null&&m.entry().kind().equals("TARGET")){
       Store.Entry e=m.entry();
+      if (!store.invites(e).isEmpty() || store.isPrivate(e))
+        throw new IOException("Legacy manifest cannot verify privacy or invitations for " + e.name());
       for(Store.Entry link:store.links(e.name(),e.owner()))
         if(!positions.contains(link.position()) && store.validLink(link,e))throw new IOException("New linked Warp sign exists for '"+e.name()+"'");
     }
@@ -141,6 +149,7 @@ final class Rollback {
       if(dirs==null||dirs.length==0){say(sender,"No migration backups found.");return;}
       java.util.Arrays.sort(dirs,(a,b)->b.getName().compareTo(a.getName()));
       for(File dir:dirs)if(validId(dir.getName())){
+        if (MigrationJournal.marked(dir.toPath(), MigrationJournal.RESTORED)) continue;
         try{int count=count(dir);action(sender,dir.getName()+" ("+count+" signs)","/waybridge migrate rollback select "+dir.getName());}
         catch(IOException ignored){}
       }
@@ -153,14 +162,14 @@ final class Rollback {
       try{
         int total=count(folder(args[1]));
         if(Files.exists(folder(args[1]).toPath().resolve("rollback-complete.txt"))) throw new IOException("This migration has already been rolled back");
-        selected=args[1];actor=sender instanceof Player p?p.getUniqueId():null;nonce=UUID.randomUUID();reviewed=false;expires=System.currentTimeMillis()+120_000;
+        selected=args[1];actor=actor(sender);nonce=UUID.randomUUID();reviewed=false;expires=System.currentTimeMillis()+120_000;
         say(sender,"Step 2 — Review rollback for migration "+selected+" ("+total+" signs).");
         say(sender,"This will remove only this migration's registrations and restore their original sign text. No other database records will be restored.");
         say(sender,"Disable SignWarpX before rollback. New journals reacquire existing chunks automatically. Conflicts stop the operation.");
         action(sender,"Check conflicts","/waybridge migrate rollback review "+selected+" "+nonce);
       }catch(Exception ex){say(sender,"Cannot select backup: "+ex.getMessage());}return;
     }
-    if(args.length!=3||selected==null||!selected.equals(args[1])||nonce==null||!nonce.toString().equals(args[2])||System.currentTimeMillis()>expires||(actor!=null&&(!(sender instanceof Player p)||!actor.equals(p.getUniqueId())))){
+    if(args.length!=3||selected==null||!selected.equals(args[1])||nonce==null||!nonce.toString().equals(args[2])||System.currentTimeMillis()>expires||!actor(sender).equals(actor)){
       say(sender,"Outdated or unauthorized rollback action. Restart with /waybridge migrate rollback.");return;
     }
     if(plugin.getServer().getPluginManager().isPluginEnabled("SignWarpX")){say(sender,"Disable SignWarpX before rolling back migrated signs.");return;}
@@ -192,7 +201,7 @@ final class Rollback {
         if(m.finished())continue;
         String key=m.snapshot().key();
         Location loc=m.snapshot().location();
-        if(loc==null||plugin.mamProtected(loc.getBlock()))throw new IOException("Sign unavailable or protected at "+key);
+        if(loc==null||!loc.isChunkLoaded()||plugin.mamProtected(loc.getBlock()))throw new IOException("Sign unavailable or protected at "+key);
         if(!m.started()) Files.writeString(log,key+"\tSTARTED\t"+store.registrationId(m.entry())+"\n",StandardOpenOption.APPEND,StandardOpenOption.SYNC);
         if(m.entry()!=null)store.remove(m.entry());
         if(!(loc.getBlock().getState() instanceof Sign sign))throw new IOException("Sign vanished during rollback at "+key);

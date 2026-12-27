@@ -236,6 +236,9 @@ public final class WayBridge extends JavaPlugin implements Listener {
           Store.Entry target=store.target(targetName);
           if(target==null){p.sendMessage("§cWarpTarget not found.");return true;}
           if(!target.owner().equals(p.getUniqueId())&&!admin(p)){p.sendMessage("§cOnly the target owner may manage invitations.");return true;}
+          if (!listing && migration.holdsRender(target.position())) {
+            p.sendMessage("§cTarget awaiting migration recovery."); return true;
+          }
           if(listing){
             List<UUID> invited=store.invites(target);
             p.sendMessage("§b[WayBridge]: §fInvitations for §5\""+target.name()+"\"§f: "+invited.size());
@@ -723,6 +726,10 @@ public final class WayBridge extends JavaPlugin implements Listener {
   private void refreshTargetSign(Store.Entry target) {
     enqueueSign(target);
   }
+  boolean heldForMigration(Store.Entry entry) {
+    return migration != null && migration.holdsRender(entry.position());
+  }
+
   void removed(Store.Entry e) {
     pendingSignRefreshes.remove(e.position());
     signUpdateWarnings.remove(e.position());
@@ -789,10 +796,14 @@ public final class WayBridge extends JavaPlugin implements Listener {
           return;
         }
         Store.Entry t=store.target(name);UUID claim=target ? store.claim(name) : null;
+        if (t != null && migration.holdsRender(t.position())) {
+          p.sendMessage("§cTarget awaiting migration recovery."); return;
+        }
         if(target&&(t!=null||(claim!=null&&!claim.equals(p.getUniqueId())))){p.sendMessage("§cThat warp name is already reserved.");return;}
         if(warp&&t==null){rejectWarp(b,p,"Create the WarpTarget first.");return;}
         if(warp&&!store.allowed(t,p.getUniqueId())&&!admin(p)){rejectWarp(b,p,"This WarpTarget is private.");return;}
         Store.Entry e=new Store.Entry(target?"TARGET":"WARP",name,p.getUniqueId(),b.getWorld().getUID(),b.getX(),b.getY(),b.getZ(),target?null:t.owner());
+        if (migration.holdsRender(e.position())) { p.sendMessage("§cSign awaiting migration recovery."); return; }
         store.add(e,requestedPrivate);
         enqueueSign(e);
         if (target) refresh(name, p.getUniqueId());
@@ -950,7 +961,14 @@ public final class WayBridge extends JavaPlugin implements Listener {
       event.getPlayer().sendMessage("§cThis block supports a registered WayBridge sign. Remove the sign directly first.");
       return;
     }
-    Store.Entry e=at(event.getBlock());if(e==null)return;Player p=event.getPlayer();if((!e.owner().equals(p.getUniqueId())&&!admin(p)&&!(e.kind().equals("WARP")&&isTargetOwner(e,p)))||!region(p,event.getBlock().getLocation())){event.setCancelled(true);p.sendMessage("§cThis WayBridge sign is protected.");}
+    Store.Entry e=at(event.getBlock());if(e==null)return;
+    Player p=event.getPlayer();
+    if (migration.holdsRender(e.position())) {
+      event.setCancelled(true);
+      p.sendMessage("§cSign awaiting migration recovery.");
+      return;
+    }
+    if((!e.owner().equals(p.getUniqueId())&&!admin(p)&&!(e.kind().equals("WARP")&&isTargetOwner(e,p)))||!region(p,event.getBlock().getLocation())){event.setCancelled(true);p.sendMessage("§cThis WayBridge sign is protected.");}
   }
   private boolean isTargetOwner(Store.Entry warp,Player p){
     try{Store.Entry target=store.target(warp.name());return target!=null&&store.validLink(warp,target)&&target.owner().equals(p.getUniqueId());}
@@ -1019,6 +1037,9 @@ public final class WayBridge extends JavaPlugin implements Listener {
         try {
           Store.Entry target=store.target(warp.name());
           if(target==null){p.sendMessage("§cNo WarpTarget with this name exists.");return;}
+          if (migration.holdsRender(warp.position()) || migration.holdsRender(target.position())) {
+            p.sendMessage("§cSign awaiting migration recovery."); return;
+          }
           if(store.validLink(warp,target)){relinkSelections.remove(p.getUniqueId());p.sendMessage("§eThis Warp sign is already linked.");return;}
           if(!target.owner().equals(warp.targetOwner())){p.sendMessage("§cThe new WarpTarget has a different owner; relinking is prohibited.");return;}
           if(!warp.owner().equals(p.getUniqueId())&&!target.owner().equals(p.getUniqueId())&&!admin(p)){
@@ -1055,6 +1076,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
         Store.Entry chosen=at(clicked);
         if(chosen!=null && reconciliation.classify(chosen)!=SignReconciliationService.Condition.VALID)return;
         if(chosen==null||!chosen.kind().equals("TARGET")){p.sendMessage("§eSelect a registered WarpTarget sign.");return;}
+        if (migration.holdsRender(chosen.position())) { p.sendMessage("§cSign awaiting migration recovery."); return; }
         if(!chosen.owner().equals(p.getUniqueId())&&!admin(p)){p.sendMessage("§cYou do not own that WarpTarget.");return;}
         if(!region(p,clicked.getLocation())){p.sendMessage("§cRegion protection prevents this change.");return;}
         try{
