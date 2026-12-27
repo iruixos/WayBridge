@@ -20,7 +20,7 @@ final class WayBridgeTabCompleter implements TabCompleter {
       "help", "list", "inspect", "private", "public", "relink", "invite", "uninvite", "invites");
   private static final List<String> ADMIN = List.of("reload", "migrate", "reservation", "repair");
   private static final List<String> MIGRATION = List.of(
-      "rollback", "select", "signwarpx", "back", "reset", "next", "previous", "status", "cancel", "confirm");
+      "rollback", "recover", "select", "signwarpx", "back", "reset", "next", "previous", "status", "cancel", "confirm");
   private final Store store;
 
   WayBridgeTabCompleter(Store store) { this.store = store; }
@@ -66,9 +66,13 @@ final class WayBridgeTabCompleter implements TabCompleter {
     }
     if (!(sender instanceof Player player)) return List.of();
     if (!action.equals("invite") && !action.equals("uninvite") && !action.equals("invites")) return List.of();
-    if (args.length == 2) return targetSuggestions(player, args[1]);
-    if (args.length == 3 && !action.equals("invites")) return playerSuggestions(player, action, args[1], args[2]);
-    return List.of();
+    String prefix=String.join(" ",java.util.Arrays.copyOfRange(args,1,args.length));
+    List<String> choices=new ArrayList<>();
+    for(String target:targetSuggestions(player,prefix)) choices.add(InviteArguments.completion(target,args));
+    if(!action.equals("invites") && args.length>=3){
+      choices.addAll(playerSuggestions(player,action,InviteArguments.target(args,false),args[args.length-1]));
+    }
+    return choices.stream().distinct().toList();
   }
 
   private List<String> targetSuggestions(Player player, String prefix) {

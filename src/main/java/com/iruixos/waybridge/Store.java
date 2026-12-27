@@ -19,7 +19,42 @@ final class Store implements AutoCloseable {
     String position() { return world+":"+x+":"+y+":"+z; }
     Location location() { World w=Bukkit.getWorld(world); return w==null?null:new Location(w,x,y,z); }
   }
+  private record Position(UUID world, int x, int y, int z) {}
+  private final java.util.Map<Position,Entry> positions = new java.util.HashMap<>();
+  private record Section(UUID world,int x,int y,int z) {}
+  private final java.util.Map<Section,Integer> supportSections=new java.util.HashMap<>();
+  private final SignAreas signAreas = new SignAreas();
   private final Connection db;
+
+  boolean maySupportSign(UUID world,int x,int y,int z){
+    return supportSections.containsKey(new Section(world,x>>3,y>>3,z>>3));
+  }
+
+  private void index(Entry entry,boolean add){
+    signAreas.update(entry, add);
+    if(add)positions.put(position(entry),entry);
+    else positions.remove(position(entry));
+    // A sign, its direct support, a connected bed half or that bed's floor
+    // cannot be farther than three blocks from the registration.
+    for(int x=(entry.x()-3)>>3;x<=(entry.x()+3)>>3;x++)
+      for(int y=(entry.y()-3)>>3;y<=(entry.y()+3)>>3;y++)
+        for(int z=(entry.z()-3)>>3;z<=(entry.z()+3)>>3;z++){
+          Section section=new Section(entry.world(),x,y,z);
+          if(add)supportSections.merge(section,1,Integer::sum);
+          else supportSections.computeIfPresent(section,(key,count)->count==1?null:count-1);
+        }
+  }
+
+
+  Entry cachedAt(UUID world, int x, int y, int z) {
+    return positions.get(new Position(world,x,y,z));
+  }
+  private Position position(Entry e) { return new Position(e.world(),e.x(),e.y(),e.z()); }
+
+  boolean overlaps(UUID world, org.bukkit.util.BoundingBox box) {
+    return signAreas.overlaps(world, box);
+  }
+
   Store(File folder) throws Exception {
     folder.mkdirs();
     db=DriverManager.getConnection("jdbc:sqlite:"+new File(folder,"data.db").getAbsolutePath());
@@ -36,6 +71,14 @@ final class Store implements AutoCloseable {
       boolean hasId=false;
       try(ResultSet cols=s.executeQuery("PRAGMA table_info(signs)")){while(cols.next())if("target_id".equalsIgnoreCase(cols.getString("name")))hasId=true;}
       if(!hasId)s.execute("ALTER TABLE signs ADD COLUMN target_id TEXT");
+      boolean hasRegistrationId=false;
+      try(ResultSet cols=s.executeQuery("PRAGMA table_info(signs)")) {
+        while(cols.next()) if("registration_id".equalsIgnoreCase(cols.getString("name"))) hasRegistrationId=true;
+      }
+      if(!hasRegistrationId) s.execute("ALTER TABLE signs ADD COLUMN registration_id TEXT");
+      s.execute("UPDATE signs SET registration_id=lower(hex(randomblob(16))) WHERE registration_id IS NULL");
+      s.execute("CREATE UNIQUE INDEX IF NOT EXISTS sign_identities ON signs(registration_id)");
+      s.execute("CREATE INDEX IF NOT EXISTS warps_by_identity_owner ON signs(target_id,target_owner) WHERE kind='WARP'");
       // Upgrade existing targets first, then associate only currently valid links.
       try(PreparedStatement q=db.prepareStatement("SELECT world,x,y,z,name,owner FROM signs WHERE kind='TARGET' AND target_id IS NULL");ResultSet r=q.executeQuery()){
         while(r.next()){
@@ -48,12 +91,35 @@ final class Store implements AutoCloseable {
       s.execute("UPDATE signs SET target_id=(SELECT t.target_id FROM signs t WHERE t.kind='TARGET' AND t.name=signs.name AND t.owner=signs.target_owner) WHERE kind='WARP' AND target_id IS NULL AND EXISTS(SELECT 1 FROM signs t WHERE t.kind='TARGET' AND t.name=signs.name AND t.owner=signs.target_owner)");
       s.execute("CREATE TABLE IF NOT EXISTS claims (name TEXT PRIMARY KEY COLLATE NOCASE, owner TEXT NOT NULL)");
     }
+    for(Entry e:all())index(e,true);
+  }
+  String cleanupIdentity(Entry e) throws SQLException {
+    return identityAt(e, "SELECT registration_id || ':' || coalesce(target_id,'') FROM signs WHERE world=? AND x=? AND y=? AND z=?");
+  }
+  String registrationId(Entry e) throws SQLException {
+    return identityAt(e, "SELECT registration_id FROM signs WHERE world=? AND x=? AND y=? AND z=?");
   }
   String targetId(Entry e) throws SQLException {
-    try(PreparedStatement p=db.prepareStatement("SELECT target_id FROM signs WHERE world=? AND x=? AND y=? AND z=?")){
+    return identityAt(e, "SELECT target_id FROM signs WHERE world=? AND x=? AND y=? AND z=?");
+  }
+  private String identityAt(Entry e,String sql) throws SQLException {
+    try(PreparedStatement p=db.prepareStatement(sql)){
       p.setString(1,e.world().toString());p.setInt(2,e.x());p.setInt(3,e.y());p.setInt(4,e.z());
       try(ResultSet r=p.executeQuery()){return r.next()?r.getString(1):null;}
     }
+  }
+  record Trip(Entry source, Entry target, String sourceId, String targetId) {}
+  Trip captureTrip(Entry source,Entry target) throws SQLException {
+    String sourceId=registrationId(source), destinationId=targetId(target);
+    if(sourceId==null || destinationId==null || !validLink(source,target))return null;
+    return new Trip(source,target,sourceId,destinationId);
+  }
+  boolean matchesTrip(Trip trip) throws SQLException {
+    Entry source=trip.source(),target=trip.target();
+    return source.equals(cachedAt(source.world(),source.x(),source.y(),source.z()))
+        && target.equals(cachedAt(target.world(),target.x(),target.y(),target.z()))
+        && trip.sourceId().equals(registrationId(source))
+        && trip.targetId().equals(targetId(target)) && trip.targetId().equals(targetId(source));
   }
   int linkedCount(Entry target) throws SQLException {
     String id=targetId(target);
@@ -105,6 +171,22 @@ final class Store implements AutoCloseable {
   private List<Entry> query(String sql, Object... args) throws SQLException {
     try(PreparedStatement p=db.prepareStatement(sql)) {for(int i=0;i<args.length;i++)p.setObject(i+1,args[i]);try(ResultSet r=p.executeQuery()){List<Entry> out=new ArrayList<>();while(r.next())out.add(read(r));return out;}}
   }
+  record PageRow(long cursor, Entry entry) {}
+  List<PageRow> chunkPage(UUID world,int cx,int cz,long cursor,int limit) throws SQLException {
+    return page("SELECT rowid,* FROM signs WHERE world=? AND x>=? AND x<? AND z>=? AND z<? AND rowid>? ORDER BY rowid LIMIT ?",
+        world.toString(),cx*16,cx*16+16,cz*16,cz*16+16,cursor,limit);
+  }
+  List<PageRow> linkPage(String name,UUID owner,long cursor,int limit) throws SQLException {
+    return page("SELECT rowid,* FROM signs WHERE kind='WARP' AND name=? AND target_owner=? AND rowid>? ORDER BY rowid LIMIT ?",name,owner.toString(),cursor,limit);
+  }
+  private List<PageRow> page(String sql,Object... args) throws SQLException {
+    try(var p=db.prepareStatement(sql)){
+      for(int i=0;i<args.length;i++)p.setObject(i+1,args[i]);
+      List<PageRow> rows=new ArrayList<>();
+      try(var result=p.executeQuery()){while(result.next())rows.add(new PageRow(result.getLong(1),read(result)));}
+      return rows;
+    }
+  }
   Entry at(Location l) throws SQLException {return query("SELECT * FROM signs WHERE world=? AND x=? AND y=? AND z=?",l.getWorld().getUID().toString(),l.getBlockX(),l.getBlockY(),l.getBlockZ()).stream().findFirst().orElse(null);}
   Entry target(String name) throws SQLException {return query("SELECT * FROM signs WHERE kind='TARGET' AND name=?",name).stream().findFirst().orElse(null);}
   List<Entry> inChunk(UUID world,int cx,int cz) throws SQLException {return query("SELECT * FROM signs WHERE world=? AND x>=? AND x<? AND z>=? AND z<?",world.toString(),cx*16,cx*16+16,cz*16,cz*16+16);}
@@ -146,6 +228,13 @@ final class Store implements AutoCloseable {
   }
   void add(Entry e) throws SQLException { add(e,false); }
   void add(Entry e,boolean privateTarget) throws SQLException {
+    insert(e,privateTarget,UUID.randomUUID().toString(),null);
+  }
+  void addImported(Entry e, boolean privateTarget, String registrationId, String expectedTargetId) throws SQLException {
+    if(registrationId == null || expectedTargetId == null) throw new SQLException("Missing migration identity");
+    insert(e,privateTarget,registrationId,expectedTargetId);
+  }
+  private void insert(Entry e, boolean privateTarget, String registrationId, String expectedTargetId) throws SQLException {
     boolean auto=db.getAutoCommit();db.setAutoCommit(false);
     try {
       if(e.kind().equals("TARGET")) {
@@ -154,17 +243,19 @@ final class Store implements AutoCloseable {
       try(PreparedStatement p=db.prepareStatement("INSERT INTO signs(kind,name,owner,world,x,y,z,target_owner) VALUES(?,?,?,?,?,?,?,?)")){
         p.setString(1,e.kind());p.setString(2,e.name());p.setString(3,e.owner().toString());p.setString(4,e.world().toString());p.setInt(5,e.x());p.setInt(6,e.y());p.setInt(7,e.z());p.setString(8,e.targetOwner()==null?null:e.targetOwner().toString());p.executeUpdate();
       }
-      String id=e.kind().equals("TARGET")?UUID.randomUUID().toString():null;
+      String id=expectedTargetId!=null?expectedTargetId:UUID.randomUUID().toString();
       if(e.kind().equals("WARP")) {
         Entry target=target(e.name());
         if(target==null||!target.owner().equals(e.targetOwner()))throw new SQLException("Target is no longer available");
         id=targetId(target);
+        if(id==null || (expectedTargetId!=null && !expectedTargetId.equals(id)))throw new SQLException("Target identity changed");
       }
-      try(PreparedStatement p=db.prepareStatement("UPDATE signs SET target_id=? WHERE world=? AND x=? AND y=? AND z=?")){
-        p.setString(1,id);p.setString(2,e.world().toString());p.setInt(3,e.x());p.setInt(4,e.y());p.setInt(5,e.z());p.executeUpdate();}
+      try(PreparedStatement p=db.prepareStatement("UPDATE signs SET registration_id=?,target_id=? WHERE world=? AND x=? AND y=? AND z=?")){
+        p.setString(1,registrationId);p.setString(2,id);p.setString(3,e.world().toString());p.setInt(4,e.x());p.setInt(5,e.y());p.setInt(6,e.z());p.executeUpdate();}
       if(e.kind().equals("TARGET"))try(PreparedStatement p=db.prepareStatement("INSERT INTO target_access(target_id,name,owner,private) VALUES(?,?,?,?)")){
         p.setString(1,id);p.setString(2,e.name());p.setString(3,e.owner().toString());p.setInt(4,privateTarget?1:0);p.executeUpdate();}
       db.commit();
+      index(e,true);
     } catch(SQLException ex){db.rollback();throw ex;}finally{db.setAutoCommit(auto);}
   }
   void backup(File destination) throws SQLException {
@@ -193,6 +284,7 @@ final class Store implements AutoCloseable {
         p.setString(1,e.name());p.setString(2,e.name());p.executeUpdate();
       }
       db.commit();
+      index(e,false);
     }catch(SQLException ex){db.rollback();throw ex;}finally{db.setAutoCommit(auto);}
   }
   @Override public void close() throws SQLException {db.close();}

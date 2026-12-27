@@ -81,12 +81,10 @@ public final class WayBridge extends JavaPlugin implements Listener {
   // Chunk refreshes are deferred and processed in a bounded main-thread budget.
   // The pending keys are deduplicated so repeated chunk load notifications cannot flood the queue.
   private record ChunkKey(UUID world, int x, int z) {}
-  private final Deque<ChunkKey> pendingRefreshChunks = new ArrayDeque<>();
-  private final Set<ChunkKey> queuedRefreshChunks = new HashSet<>();
-  private final Deque<Store.Entry> pendingSignRefreshes = new ArrayDeque<>();
-  // A changed target may be in an unloaded chunk. Retain its refresh request
-  // independently of the bounded cosmetic chunk queue, until its chunk loads.
-  private final Map<String,Store.Entry> dirtyTargets = new HashMap<>();
+  private final java.util.LinkedHashMap<ChunkKey,Long> pendingRefreshChunks = new java.util.LinkedHashMap<>();
+  private record NetworkKey(String name,UUID owner) {}
+  private final java.util.LinkedHashMap<NetworkKey,Long> dirtyNetworks = new java.util.LinkedHashMap<>();
+  private final java.util.LinkedHashMap<String,Store.Entry> pendingSignRefreshes = new java.util.LinkedHashMap<>();
   private BukkitTask refreshWorker;
   private BukkitTask diagnosticWorker;
   private Logger diagnosticLogger;
@@ -103,16 +101,15 @@ public final class WayBridge extends JavaPlugin implements Listener {
   // Generation tokens invalidate callbacks after disconnect, death or replacement.
   private final Map<UUID, UUID> activeTeleports = new HashMap<>();
   private final Map<UUID, Location> teleportOrigins = new HashMap<>();
-  private final Set<UUID> waybridgeTeleportEvents = new java.util.HashSet<>();
+  private final Map<UUID,Location> submittedDestinations = new HashMap<>();
   private final Set<String> signUpdateWarnings = new java.util.HashSet<>();
   private static final class PendingTeleport {
     final Location origin;
-    final UUID targetOwner;
-    final String warpName;
+    final Store.Trip route;
     BukkitTask task;
     int remaining;
-    PendingTeleport(Location origin, UUID targetOwner, String warpName, int remaining) {
-      this.origin=origin; this.targetOwner=targetOwner; this.warpName=warpName; this.remaining=remaining;
+    PendingTeleport(Location origin, Store.Trip route, int remaining) {
+      this.origin=origin; this.route=route; this.remaining=remaining;
     }
   }
   private record PrivacySelection(boolean makePrivate, long expiresAt) {}
@@ -181,6 +178,10 @@ public final class WayBridge extends JavaPlugin implements Listener {
     migration=new Migration(this,store);
     reconciliation=new SignReconciliationService(this,store);
     repair=new Repair(this,store,reconciliation);
+    migration.resumeJournals();
+    for (World world:Bukkit.getWorlds()) {
+      for (var chunk:world.getLoadedChunks()) pendingRefreshChunks.put(new ChunkKey(world.getUID(),chunk.getX(),chunk.getZ()),0L);
+    }
     Objects.requireNonNull(getCommand("waybridge")).setExecutor((sender,cmd,label,args)->{
       if(args.length==0||args[0].equalsIgnoreCase("help")) {
         int page=1;
@@ -206,7 +207,8 @@ public final class WayBridge extends JavaPlugin implements Listener {
         boolean listing=args[0].equalsIgnoreCase("invites");
         if(args.length<(listing?2:3)){p.sendMessage("§cUsage: /waybridge "+args[0]+" <target>"+(listing?"":" <player>"));return true;}
         try {
-          Store.Entry target=store.target(args[1]);
+          String targetName=InviteArguments.target(args,listing);
+          Store.Entry target=store.target(targetName);
           if(target==null){p.sendMessage("§cWarpTarget not found.");return true;}
           if(!target.owner().equals(p.getUniqueId())&&!admin(p)){p.sendMessage("§cOnly the target owner may manage invitations.");return true;}
           if(listing){
@@ -214,11 +216,11 @@ public final class WayBridge extends JavaPlugin implements Listener {
             p.sendMessage("§b[WayBridge]: §fInvitations for §5\""+target.name()+"\"§f: "+invited.size());
             for(UUID id:invited)p.sendMessage("§7• §f"+Objects.requireNonNullElse(Bukkit.getOfflinePlayer(id).getName(),id.toString()));
           }else{
-            org.bukkit.OfflinePlayer player=Bukkit.getOfflinePlayerIfCached(args[2]);
+            org.bukkit.OfflinePlayer player=Bukkit.getOfflinePlayerIfCached(args[args.length-1]);
             if(player==null){p.sendMessage("§cPlayer not found in the server's profile cache. They must join first.");return true;}
             if(player.getUniqueId().equals(target.owner())){p.sendMessage("§cThe target owner already has access.");return true;}
             store.invite(target,player.getUniqueId(),args[0].equalsIgnoreCase("invite"));
-            p.sendMessage(Component.text("[WayBridge]: ",NamedTextColor.AQUA).append(Component.text((args[0].equalsIgnoreCase("invite")?"Invited ":"Removed ")+args[2]+(args[0].equalsIgnoreCase("invite")?" to ":" from "),NamedTextColor.WHITE)).append(Component.text("\""+target.name()+"\"",NamedTextColor.DARK_PURPLE)));
+            p.sendMessage(Component.text("[WayBridge]: ",NamedTextColor.AQUA).append(Component.text((args[0].equalsIgnoreCase("invite")?"Invited ":"Removed ")+args[args.length-1]+(args[0].equalsIgnoreCase("invite")?" to ":" from "),NamedTextColor.WHITE)).append(Component.text("\""+target.name()+"\"",NamedTextColor.DARK_PURPLE)));
           }
         }catch(SQLException ex){error(ex);p.sendMessage("§cCould not update invitations.");}
         return true;
@@ -259,10 +261,24 @@ public final class WayBridge extends JavaPlugin implements Listener {
           p.sendMessage(Component.text("[WayBridge] ",NamedTextColor.AQUA)
               .append(Component.text((e.kind().equals("TARGET")?"WarpTarget":"Warp")+" ",NamedTextColor.WHITE))
               .append(Component.text("\""+e.name()+"\"",NamedTextColor.DARK_PURPLE)));
+          p.sendMessage("§7Physical source: §f"+reconciliation.classify(e).name().toLowerCase(Locale.ROOT)
+              +" §7| Registration: §fpresent");
+          Store.Entry target=e.kind().equals("TARGET")?e:store.target(e.name());
+          boolean linked=target!=null && (e.kind().equals("TARGET") || store.validLink(e,target));
+          p.sendMessage("§7Link identity: §f"+(linked?"current":"missing or changed"));
+          if(!linked)return true;
+          boolean allowed=p.hasPermission("waybridge.use") && (admin(p)||store.allowed(target,p.getUniqueId()));
+          p.sendMessage("§7Travel access: §f"+(allowed?"allowed":"denied"));
+          if(!allowed)return true;
           p.sendMessage("§7Owner UUID: §f"+e.owner());
-          p.sendMessage("§7Coordinates: §f"+e.x()+", "+e.y()+", "+e.z());
-          if(e.kind().equals("WARP"))p.sendMessage("§7Destination: §f"+(store.target(e.name())!=null&&store.validLink(e,store.target(e.name()))?"Active":"Inactive"));
-          else p.sendMessage("§7Linked Warp signs: §f"+store.linkedCount(e));
+          p.sendMessage("§7Sign coordinates: §f"+e.x()+", "+e.y()+", "+e.z());
+          if(e.kind().equals("TARGET"))p.sendMessage("§7Linked Warp signs: §f"+store.linkedCount(e));
+          var status=reconciliation.classify(target);
+          p.sendMessage("§7Physical destination: §f"+status.name().toLowerCase(Locale.ROOT));
+          if(status==SignReconciliationService.Condition.VALID){
+            Location landing=safeArrival(target.location());
+            p.sendMessage("§7Landing in loaded chunks: §f"+(landing==null?"none found":"available"));
+          }else p.sendMessage("§7Landing: §fnot checked");
         }catch(SQLException ex){error(ex);p.sendMessage("§cUnable to inspect this sign.");}
         return true;
       }
@@ -347,7 +363,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
       getLogger().warning("Could not count registered signs: " + ex.getMessage());
     }
   }
-  @Override public void onDisable(){if(repair!=null)repair.clear();if(refreshWorker!=null)refreshWorker.cancel();if(diagnosticWorker!=null)diagnosticWorker.cancel();pendingRefreshChunks.clear();queuedRefreshChunks.clear();pendingSignRefreshes.clear();dirtyTargets.clear();if(reconciliation!=null)reconciliation.clear();activeTeleports.clear();teleportOrigins.clear();waybridgeTeleportEvents.clear();for(UUID id:new ArrayList<>(pendingTeleports.keySet())) cancelCountdown(id,null);privacySelections.clear();relinkSelections.clear();pendingReservations.clear();if(migration!=null)migration.stop();if(store!=null)try{store.close();}catch(Exception e){getLogger().warning(e.toString());}closeDiagnosticLogging();}
+  @Override public void onDisable(){if(repair!=null)repair.clear();if(refreshWorker!=null)refreshWorker.cancel();if(diagnosticWorker!=null)diagnosticWorker.cancel();pendingRefreshChunks.clear();dirtyNetworks.clear();pendingSignRefreshes.clear();if(reconciliation!=null)reconciliation.clear();activeTeleports.clear();teleportOrigins.clear();submittedDestinations.clear();for(UUID id:new ArrayList<>(pendingTeleports.keySet())) cancelCountdown(id,null);privacySelections.clear();relinkSelections.clear();pendingReservations.clear();if(migration!=null)migration.stop();if(store!=null)try{store.close();}catch(Exception e){getLogger().warning(e.toString());}closeDiagnosticLogging();}
   private void error(Exception ex){getLogger().severe("Database error: "+ex);}
   private boolean admin(Player p){return p.isOp()||p.hasPermission("waybridge.admin");}
   private boolean region(Player p,Location l){
@@ -361,60 +377,110 @@ public final class WayBridge extends JavaPlugin implements Listener {
   /**
    * Public integration API for other plugins, including VanillaPlusSuite.
    * Returns true for any registered WayBridge sign, whether its destination
-   * is currently active or missing. This is a read-only database lookup.
+   * is currently active or missing. Committed registrations are indexed in memory.
    *
-   * Call on the primary server thread. If the database cannot be queried,
+   * Call on the primary server thread. When state is unavailable,
    * fail closed so integrations do not accidentally modify protected signs.
    *
    * @param block the block to check; null is treated as unregistered
    * @return whether WayBridge has a registration at this block position
    */
   public boolean isRegisteredSign(Block block) {
-    if (block == null || store == null) return false;
-    try {
-      return store.at(block.getLocation()) != null;
-    } catch (SQLException ex) {
-      getLogger().warning("Unable to check registered sign: " + ex.getMessage());
-      return true;
+    if(block==null)return false;
+    if(!Bukkit.isPrimaryThread() || store==null)return true;
+    return at(block)!=null;
+  }
+
+  /** Exact registered sign or physical supporting block; primary thread only. */
+  public boolean isRegisteredSignOrSupport(Block block) {
+    if(block==null)return false;
+    if(!Bukkit.isPrimaryThread() || store==null)return true;
+    return at(block)!=null || supportsRegisteredSign(block);
+  }
+
+  /** Area placement query retaining the one-block safety margin around each sign. */
+  public boolean hasRegisteredSigns(World world, org.bukkit.util.BoundingBox box) {
+    return hasProtectedBlocks(world, box);
+  }
+
+  /** Indexed placement API for Mark & Mantle. The query never opens a chunk or reads SQL. */
+  public boolean hasProtectedBlocks(World world, org.bukkit.util.BoundingBox box) {
+    if (!Bukkit.isPrimaryThread() || world == null || box == null || store == null) return true;
+    return store.overlaps(world.getUID(), box);
+  }
+
+  private org.bukkit.plugin.Plugin mamProvider;
+  private java.lang.reflect.Method mamMethod;
+  boolean mamProtected(Block block) {
+    return mamProtected(block.getWorld(), block.getX(), block.getY(), block.getZ());
+  }
+
+  boolean mamProtected(World world, int x, int y, int z) {
+    var mam=Bukkit.getPluginManager().getPlugin("MarkAndMantle");
+    if(mam!=mamProvider){
+      mamProvider=mam; mamMethod=null;
+      if(mam!=null)try{
+        mamMethod=mam.getClass().getMethod("hasProtectedBlocks", World.class,org.bukkit.util.BoundingBox.class);
+      }catch(ReflectiveOperationException ex){getLogger().warning("Mark & Mantle protection API unavailable: "+ex.getMessage());}
     }
+    if(mam==null)return false;
+    if(!mam.isEnabled() || mamMethod==null)return true;
+    try {
+      return !Boolean.FALSE.equals(mamMethod.invoke(mam,world,new org.bukkit.util.BoundingBox(
+          x-1.0,y-1.0,z-1.0,x+2.0,y+2.0,z+2.0)));
+    }catch(ReflectiveOperationException|RuntimeException ex){return true;}
   }
 
   private boolean sign(Block b){return b.getState() instanceof Sign;}
-  private Store.Entry at(Block b){try{return store.at(b.getLocation());}catch(SQLException e){error(e);return null;}}
+  private Store.Entry at(Block b){return store.cachedAt(b.getWorld().getUID(),b.getX(),b.getY(),b.getZ());}
+
+  private void enqueueSign(Store.Entry entry){
+    if(entry!=null)pendingSignRefreshes.put(entry.position(),entry);
+  }
+
+  private long teleportCooldownMillis() {
+    return java.util.concurrent.TimeUnit.SECONDS.toMillis(Math.max(0L,getConfig().getLong("teleport-cooldown-seconds",3)));
+  }
+
   private void processRefreshQueue() {
+    if (!cooldown.isEmpty() && Bukkit.getCurrentTick() % 1200 == 0) {
+      long now=System.currentTimeMillis(), duration=teleportCooldownMillis();
+      cooldown.values().removeIf(last -> now-last >= duration);
+    }
     int chunkBudget=Math.max(1,Math.min(8,getConfig().getInt("performance.chunk-lookups-per-tick",1)));
     int signBudget=Math.max(1,Math.min(64,getConfig().getInt("performance.sign-refreshes-per-tick",4)));
-    for(int i=0;i<chunkBudget&&!pendingRefreshChunks.isEmpty();i++) {
-      ChunkKey key=pendingRefreshChunks.pollFirst();
-      queuedRefreshChunks.remove(key);
+    int limit=Math.max(128,getConfig().getInt("performance.max-pending-signs",4096));
+    for(int i=0;i<chunkBudget && pendingSignRefreshes.size()<limit && !pendingRefreshChunks.isEmpty();i++) {
+      var next=pendingRefreshChunks.pollFirstEntry();
+      ChunkKey key=next.getKey();
       World world=Bukkit.getWorld(key.world());
       if(world==null||!world.isChunkLoaded(key.x(),key.z()))continue;
       long start=System.nanoTime();
+      int pageSize=Math.min(signBudget,limit-pendingSignRefreshes.size());
       try {
-        List<Store.Entry> entries=store.inChunk(key.world(),key.x(),key.z());
-        pendingSignRefreshes.addAll(entries);
-        if(reconciliation!=null)reconciliation.inspectLoadedChunk(entries);
-      }
-      catch(SQLException ex){error(ex);}
-      finally {chunkLookupNanos+=System.nanoTime()-start;chunkLookups++;}
+        var page=store.chunkPage(key.world(),key.x(),key.z(),next.getValue(),pageSize);
+        for(var row:page)enqueueSign(row.entry());
+        if(reconciliation!=null)reconciliation.inspectLoadedChunk(page.stream().map(Store.PageRow::entry).toList());
+        if(page.size()==pageSize)pendingRefreshChunks.put(key,page.getLast().cursor());
+      }catch(SQLException ex){error(ex);}
+      finally{chunkLookupNanos+=System.nanoTime()-start;chunkLookups++;}
+    }
+    if(!dirtyNetworks.isEmpty() && pendingSignRefreshes.size()<limit){
+      var next=dirtyNetworks.pollFirstEntry();
+      NetworkKey key=next.getKey();
+      int pageSize=Math.min(signBudget,limit-pendingSignRefreshes.size());
+      try{
+        var page=store.linkPage(key.name(),key.owner(),next.getValue(),pageSize);
+        for(var row:page)enqueueSign(row.entry());
+        if(page.size()==pageSize)dirtyNetworks.put(key,page.getLast().cursor());
+      }catch(SQLException ex){error(ex);}
     }
     for(int i=0;i<signBudget&&!pendingSignRefreshes.isEmpty();i++) {
-      Store.Entry entry=pendingSignRefreshes.pollFirst();
+      Store.Entry entry=pendingSignRefreshes.pollFirstEntry().getValue();
       long start=System.nanoTime();
-      write(entry);  // Re-reads the current row before rendering.
+      write(entry);
       signRefreshNanos+=System.nanoTime()-start;
       signRefreshes++;
-    }
-    int limit=Math.max(128,getConfig().getInt("performance.max-pending-signs",4096));
-    if(pendingSignRefreshes.size()>limit) {
-      // Bound memory if a mass chunk load outruns the tick budget. Any skipped
-      // signs will be reconciled on a future chunk load or explicit refresh.
-      int discarded=0;
-      while(pendingSignRefreshes.size()>limit){pendingSignRefreshes.pollLast();discarded++;}
-      if(System.currentTimeMillis()-lastQueueWarning>60000) {
-        getLogger().warning("Deferred sign refresh queue exceeded limit; skipped "+discarded+" refreshes (access control remains database-authoritative).");
-        lastQueueWarning=System.currentTimeMillis();
-      }
     }
   }
   private void initializeDiagnosticLogging() {
@@ -476,17 +542,12 @@ public final class WayBridge extends JavaPlugin implements Listener {
     return name.endsWith("_SIGN")||name.endsWith("_HANGING_SIGN");
   }
   void write(Store.Entry e){
-    // Entries held by the cosmetic queue can be older than the database. Never
-    // let an old queued sign render overwrite a newer registration or count.
-    try {
-      Location registeredLocation=e.location();
-      if(registeredLocation==null||!registeredLocation.isChunkLoaded())return;
-      Store.Entry current=store.at(registeredLocation);
-      if(current==null||!current.equals(e))return;
-      if(!Objects.equals(store.targetId(current),store.targetId(e)))return;
-      e=current;
-    }catch(SQLException ex){error(ex);return;}
+    if(migration!=null && migration.holdsRender(e.position()))return;
+    Store.Entry current=store.cachedAt(e.world(),e.x(),e.y(),e.z());
+    if(current==null||!current.equals(e))return;
+    e=current;
     Location loc=e.location();if(loc==null||!loc.isChunkLoaded())return;
+    if(mamProtected(loc.getBlock()))return;
     if(!(loc.getBlock().getState() instanceof Sign sign)){
       warnSignUpdate(e.position(),"Registered sign block is missing; cannot refresh");return;
     }
@@ -502,24 +563,14 @@ public final class WayBridge extends JavaPlugin implements Listener {
       int linkCount=e.kind().equals("TARGET")?store.linkedCount(e):0;
       boolean connected=e.kind().equals("TARGET")?linkCount>0:target!=null&&store.validLink(e,target);
       boolean privateTarget=target!=null&&(e.kind().equals("TARGET")||connected)&&store.isPrivate(target);
-      NamedTextColor color=(e.kind().equals("WARP")&&!connected)?NamedTextColor.RED:privateTarget?NamedTextColor.LIGHT_PURPLE:(e.kind().equals("TARGET")?(connected?NamedTextColor.GREEN:NamedTextColor.YELLOW):NamedTextColor.GREEN);
       var side=sign.getSide(org.bukkit.block.sign.Side.FRONT);
-      List<Component> before=List.of(side.line(0),side.line(1),side.line(2),side.line(3));
-      side.line(0,Component.text(currentHeader,color));
-      side.line(1,Component.text(e.name()));
-      side.line(2,Component.text(Objects.requireNonNullElse(Bukkit.getOfflinePlayer(e.owner()).getName(),"Unknown")));
-      if(e.kind().equals("TARGET"))side.line(3,Component.text(privateTarget?"Private ("+linkCount+")":linkCount+" linked",privateTarget?NamedTextColor.DARK_PURPLE:NamedTextColor.BLACK));
-      else {
-        // A public Warp sign identifies the destination dimension/world, not its coordinates.
-        // Private signs deliberately retain their existing privacy indicator.
-        String destinationWorld = "World unavailable";
-        if (target != null && connected) {
-          World world = Bukkit.getWorld(target.world());
-          if (world != null) destinationWorld = world.getName();
-        }
-        side.line(3,Component.text(privateTarget&&connected?"Private":!connected?"Target missing":destinationWorld,
-            (privateTarget&&connected)?NamedTextColor.DARK_PURPLE:NamedTextColor.BLACK));
-      }
+      List<Component> before=List.copyOf(side.lines());
+      World destinationWorld=target==null?null:Bukkit.getWorld(target.world());
+      var lines=MigrationJournal.renderFront(currentHeader,e.name(),
+          Objects.requireNonNullElse(Bukkit.getOfflinePlayer(e.owner()).getName(),"Unknown"),
+          e.kind().equals("TARGET"),linkCount,connected,privateTarget,
+          destinationWorld==null?"World unavailable":destinationWorld.getName());
+      for(int i=0;i<4;i++)side.line(i,lines.get(i));
       if(before.equals(List.of(side.line(0),side.line(1),side.line(2),side.line(3)))) {
         skippedSignUpdates++;
         signUpdateWarnings.remove(e.position());
@@ -592,29 +643,32 @@ public final class WayBridge extends JavaPlugin implements Listener {
   // Locate the nearest safe standing spot, allowing arrival below elevated/hanging signs.
   // Candidate chunks are loaded asynchronously before this method is called; this method
   // never synchronously loads a chunk while checking blocks or hazards.
+  private record Offset(int dx,int dy,int dz) {
+    int distance(){return 5*(dx*dx+dz*dz)+dy*dy;}
+  }
+  private int cachedHorizontal=-1,cachedVertical=-1;
+  private List<Offset> offsets=List.of();
+  private List<Offset> arrivalOffsets(int h,int v){
+    if(h!=cachedHorizontal || v!=cachedVertical){
+      List<Offset> values=new ArrayList<>();
+      for(int x=-h;x<=h;x++)for(int z=-h;z<=h;z++)if(x*x+z*z<=h*h){
+        for(int y=-v;y<=v;y++)values.add(new Offset(x,y,z));
+      }
+      values.sort(Comparator.comparingInt(Offset::distance));
+      offsets=List.copyOf(values);cachedHorizontal=h;cachedVertical=v;
+    }
+    return offsets;
+  }
+
   private Location safeArrival(Location signLoc) {
     World world = signLoc.getWorld();
     if (netherRoof(world, signLoc.getBlockY())) return null;
     int horizontal = Math.max(1, Math.min(8, getConfig().getInt("teleport.safe-arrival.horizontal-radius", 5)));
     int vertical = Math.max(1, Math.min(16, getConfig().getInt("teleport.safe-arrival.vertical-radius", 8)));
     int sx = signLoc.getBlockX(), sy = signLoc.getBlockY(), sz = signLoc.getBlockZ();
-    List<int[]> candidates = new ArrayList<>();
-    for (int dx = -horizontal; dx <= horizontal; dx++)
-      for (int dz = -horizontal; dz <= horizontal; dz++) {
-        if (dx*dx + dz*dz > horizontal*horizontal) continue;
-        for (int dy = -vertical; dy <= vertical; dy++) {
-          int y = sy + dy;
-          if (y <= world.getMinHeight() || y + 1 >= world.getMaxHeight()
-              || netherRoof(world, y)) continue;
-          candidates.add(new int[]{sx+dx, y, sz+dz, dx, dy, dz});
-        }
-      }
-    // Closest feasible arrival wins, with a small preference for horizontal proximity
-    // and the player's preferred arrival facing (determined after selection).
-    candidates.sort(Comparator.comparingDouble(c ->
-        c[3]*c[3] + c[5]*c[5] + 0.20*c[4]*c[4]));
-    for (int[] c : candidates) {
-      int x = c[0], y = c[1], z = c[2];
+    for (Offset offset : arrivalOffsets(horizontal,vertical)) {
+      int x=sx+offset.dx(), y=sy+offset.dy(), z=sz+offset.dz();
+      if(y<=world.getMinHeight() || y+1>=world.getMaxHeight() || netherRoof(world,y))continue;
       if (!world.isChunkLoaded(x >> 4, z >> 4)) continue;
       Block feet = world.getBlockAt(x, y, z);
       Block head = feet.getRelative(org.bukkit.block.BlockFace.UP);
@@ -797,35 +851,13 @@ public final class WayBridge extends JavaPlugin implements Listener {
         .append(Component.text(created ? " created." : " deregistered.", NamedTextColor.WHITE)));
   }
   private void refreshTargetSign(Store.Entry target) {
-    if(target==null||!"TARGET".equals(target.kind()))return;
-    // Keep requests for unloaded targets even if the normal sign queue fills.
-    dirtyTargets.put(target.position(),target);
-    Location loc=target.location();
-    if(loc==null||!loc.isChunkLoaded())return;
-    try {
-      Store.Entry current=store.at(loc);
-      if(current==null||!current.equals(target)
-          ||!Objects.equals(store.targetId(current),store.targetId(target))) {
-        dirtyTargets.remove(target.position());return;
-      }
-      // Evaluate the link count at render time, never when the request is queued.
-      write(current);
-      // Any failed sign writes are still eligible for reconciliation on chunk load.
-      if(!signUpdateWarnings.contains(target.position()))dirtyTargets.remove(target.position());
-    }catch(SQLException ex){error(ex);}
-  }
-  private void refreshDirtyTargetsInChunk(ChunkKey key) {
-    if(dirtyTargets.isEmpty())return;
-    for(Store.Entry target:new ArrayList<>(dirtyTargets.values())) {
-      if(target.world().equals(key.world()) && (target.x()>>4)==key.x()
-          && (target.z()>>4)==key.z())refreshTargetSign(target);
-    }
+    enqueueSign(target);
   }
   void refresh(String name,UUID owner){
     try {
       Store.Entry target=store.target(name);
-      if(target!=null&&target.owner().equals(owner))refreshTargetSign(target);
-      for(Store.Entry link:store.links(name,owner))write(link);
+      if(target!=null&&target.owner().equals(owner))enqueueSign(target);
+      dirtyNetworks.put(new NetworkKey(name.toLowerCase(Locale.ROOT),owner),0L);
     }catch(SQLException ex){error(ex);}
   }
   @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void create(SignChangeEvent event){
@@ -839,6 +871,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
     boolean requestedPrivate=target&&net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(event.line(2)==null?Component.empty():event.line(2)).trim().equalsIgnoreCase("Private");
     Bukkit.getScheduler().runTask(this,()->{
       Block b=event.getBlock();if(!(b.getState() instanceof Sign sign))return;
+      if(mamProtected(b)){p.sendMessage("§cThis sign intersects protected Mark & Mantle infrastructure.");return;}
       try {
         if(store.at(b.getLocation())!=null)return;
         if (target && netherRoof(b.getWorld(), b.getY())) {
@@ -859,10 +892,11 @@ public final class WayBridge extends JavaPlugin implements Listener {
         if(warp&&!store.allowed(t,p.getUniqueId())&&!admin(p)){rejectWarp(b,p,"This WarpTarget is private.");return;}
         var front=sign.getSide(org.bukkit.block.sign.Side.FRONT);
         String actual=net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(front.line(0)).trim();
-        if(!actual.equalsIgnoreCase(header))return;
+        var plain=net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText();
+        if(!actual.equalsIgnoreCase(header) || !plain.serialize(front.line(1)).trim().equalsIgnoreCase(name))return;
         Store.Entry e=new Store.Entry(target?"TARGET":"WARP",name,p.getUniqueId(),b.getWorld().getUID(),b.getX(),b.getY(),b.getZ(),target?null:t.owner());
         store.add(e,requestedPrivate);
-        write(e);refresh(name,target?p.getUniqueId():t.owner());
+        enqueueSign(e);refresh(name,target?p.getUniqueId():t.owner());
         effect(b.getLocation(),target?"target-created":"link-created");
         if(warp)effect(t.location(),"linked-target");
         registrationMessage(p,e,true);
@@ -880,6 +914,13 @@ public final class WayBridge extends JavaPlugin implements Listener {
   private Block signSupport(Block signBlock) {
     var data=signBlock.getBlockData();
     String type=signBlock.getType().name();
+    if(data instanceof org.bukkit.block.data.type.WallHangingSign hanging) {
+      for(var face:horizontalFaces(hanging.getFacing())) {
+        Block support=signBlock.getRelative(face);
+        if(support.getWorld().isChunkLoaded(support.getX()>>4,support.getZ()>>4) && attachedTo(signBlock,support))return support;
+      }
+      return null;
+    }
     if(type.contains("WALL_") && data instanceof org.bukkit.block.data.Directional directional)
       return signBlock.getRelative(directional.getFacing().getOppositeFace());
     if(type.contains("HANGING_SIGN") && !type.contains("WALL_"))
@@ -903,6 +944,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
   // either half destroys the entire bed, including signs attached to the other half.
   // The floor beneath either half can also cause the bed to pop off when removed.
   private boolean supportsRegisteredSign(Block support) {
+    if(!store.maySupportSign(support.getWorld().getUID(),support.getX(),support.getY(),support.getZ()))return false;
     if(directlySupportsRegisteredSign(support))return true;
     if(support.getBlockData() instanceof org.bukkit.block.data.type.Bed)
       return bedHasRegisteredSign(support);
@@ -916,10 +958,13 @@ public final class WayBridge extends JavaPlugin implements Listener {
         org.bukkit.block.BlockFace.UP,org.bukkit.block.BlockFace.DOWN,
         org.bukkit.block.BlockFace.NORTH,org.bukkit.block.BlockFace.SOUTH,
         org.bukkit.block.BlockFace.EAST,org.bukkit.block.BlockFace.WEST}) {
+      if(store.cachedAt(support.getWorld().getUID(),support.getX()+face.getModX(),
+          support.getY()+face.getModY(),support.getZ()+face.getModZ())==null)continue;
       Block neighbor=support.getRelative(face);
+      if(!neighbor.getWorld().isChunkLoaded(neighbor.getX()>>4,neighbor.getZ()>>4))return true;
       if(!signMaterial(neighbor.getType()) || !attachedTo(neighbor,support))continue;
       // Fail closed on a failed SQLite lookup, like the public sign-protection API.
-      if(isRegisteredSign(neighbor))return true;
+      return true;
     }
     return false;
   }
@@ -936,9 +981,21 @@ public final class WayBridge extends JavaPlugin implements Listener {
         || other.getType()!=half.getType())return false;
     return directlySupportsRegisteredSign(other);
   }
-  private boolean attachedTo(Block signBlock,Block support) {
+  static List<org.bukkit.block.BlockFace> horizontalFaces(org.bukkit.block.BlockFace facing){
+    return facing.getModX()==0?List.of(org.bukkit.block.BlockFace.EAST,org.bukkit.block.BlockFace.WEST)
+        :List.of(org.bukkit.block.BlockFace.NORTH,org.bukkit.block.BlockFace.SOUTH);
+  }
+  static boolean attachedTo(Block signBlock,Block support) {
     var data=signBlock.getBlockData();
     String type=signBlock.getType().name();
+    if(data instanceof org.bukkit.block.data.type.WallHangingSign hanging) {
+      var toward=signBlock.getFace(support);
+      if(toward==null || !horizontalFaces(hanging.getFacing()).contains(toward))return false;
+      var supporter=support.getBlockData();
+      if(supporter instanceof org.bukkit.block.data.type.WallHangingSign next)
+        return (next.getFacing().getModX()==0) == (hanging.getFacing().getModX()==0);
+      return supporter.isFaceSturdy(toward.getOppositeFace(),org.bukkit.block.BlockSupport.FULL);
+    }
     if(type.contains("WALL_") && data instanceof org.bukkit.block.data.Directional directional)
       return signBlock.getRelative(directional.getFacing().getOppositeFace()).equals(support);
     if(type.contains("HANGING_SIGN") && !type.contains("WALL_"))
@@ -984,11 +1041,27 @@ public final class WayBridge extends JavaPlugin implements Listener {
     try{Store.Entry target=store.target(warp.name());return target!=null&&store.validLink(warp,target)&&target.owner().equals(p.getUniqueId());}
     catch(SQLException ex){error(ex);return false;}
   }
-  @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void broke(BlockBreakEvent event){Store.Entry e=at(event.getBlock());if(e==null)return;Bukkit.getScheduler().runTask(this,()->{if(event.getBlock().getState() instanceof Sign)return;try{store.remove(e);refresh(e.name(),e.kind().equals("TARGET")?e.owner():e.targetOwner());
-        registrationMessage(event.getPlayer(),e,false);
-        effect(event.getBlock().getLocation(),"unlinked");
-        if(e.kind().equals("TARGET")){for(Store.Entry link:store.links(e.name(),e.owner()))effect(link.location(),"unlinked");}
-        else {Store.Entry t=store.target(e.name());if(t!=null&&t.owner().equals(e.targetOwner()))effect(t.location(),"unlinked");}}catch(SQLException ex){error(ex);}});}
+  @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void broke(BlockBreakEvent event){
+    Store.Entry e=at(event.getBlock());if(e==null)return;
+    try{
+      String generation=store.registrationId(e);
+      Bukkit.getScheduler().runTask(this,()->{
+        if(event.getBlock().getState() instanceof Sign)return;
+        try{
+          if(generation==null || !generation.equals(store.registrationId(e)))return;
+          store.remove(e);refresh(e.name(),e.kind().equals("TARGET")?e.owner():e.targetOwner());
+          registrationMessage(event.getPlayer(),e,false);
+          effect(event.getBlock().getLocation(),"unlinked");
+          if(e.kind().equals("TARGET")){
+            for(Store.Entry link:store.links(e.name(),e.owner()))effect(link.location(),"unlinked");
+          }else{
+            Store.Entry target=store.target(e.name());
+            if(target!=null&&target.owner().equals(e.targetOwner()))effect(target.location(),"unlinked");
+          }
+        }catch(SQLException ex){error(ex);}
+      });
+    }catch(SQLException ex){error(ex);}
+  }
   // Paper 26.3: prevent submitted edits with SignChangeEvent. Existing sign
   // interactions are cancelled below, preventing vanilla editor access.
   @EventHandler(priority=EventPriority.LOWEST) public void change(SignChangeEvent event){if(at(event.getBlock())!=null)event.setCancelled(true);}
@@ -1062,6 +1135,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
         event.setCancelled(true);
         if(System.currentTimeMillis()>selection.expiresAt()){privacySelections.remove(p.getUniqueId());p.sendMessage("§cWarpTarget selection expired.");return;}
         Store.Entry chosen=at(clicked);
+        if(chosen!=null && reconciliation.classify(chosen)!=SignReconciliationService.Condition.VALID)return;
         if(chosen==null||!chosen.kind().equals("TARGET")){p.sendMessage("§eSelect a registered WarpTarget sign.");return;}
         if(!chosen.owner().equals(p.getUniqueId())&&!admin(p)){p.sendMessage("§cYou do not own that WarpTarget.");return;}
         if(!region(p,clicked.getLocation())){p.sendMessage("§cRegion protection prevents this change.");return;}
@@ -1102,6 +1176,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
       return;
     }
     if(event.getAction()!=Action.RIGHT_CLICK_BLOCK)return;
+    if(reconciliation.classify(e)!=SignReconciliationService.Condition.VALID)return;
     // Cancels editor opening, dye/glow/wax changes, and other right-click edits.
     // Applies to either hand; teleportation itself is main-hand only.
     event.setCancelled(true);
@@ -1113,18 +1188,21 @@ public final class WayBridge extends JavaPlugin implements Listener {
     }
     if(!e.kind().equals("WARP"))return;
     Player p=event.getPlayer();if(!p.hasPermission("waybridge.use")){p.sendMessage("§cNo permission to use WayBridge.");return;}
-    long now=System.currentTimeMillis();if(now-cooldown.getOrDefault(p.getUniqueId(),0L)<getConfig().getLong("teleport-cooldown-seconds",3)*1000L)return;
+    Long last=cooldown.get(p.getUniqueId());
+    if(last!=null && System.currentTimeMillis()-last<teleportCooldownMillis())return;
     try{
-      Store.Entry t=store.target(e.name());if(t==null||!store.validLink(e,t)){missingWarpMessage(p,e);write(e);return;}
+      Store.Entry t=store.target(e.name());if(t==null||!store.validLink(e,t)){missingWarpMessage(p,e);enqueueSign(e);return;}
       if(!store.allowed(t,p.getUniqueId())&&!admin(p)){p.sendMessage("§cYou do not have permission to use this private WarpTarget.");return;}
       if(activeTeleports.containsKey(p.getUniqueId())||pendingTeleports.containsKey(p.getUniqueId())) {
         p.sendMessage("§eYou already have a teleport pending.");return;
       }
+      Store.Trip route=store.captureTrip(e,t);
+      if(route==null){missingWarpMessage(p,e);return;}
       if(getConfig().getBoolean("teleport.countdown.enabled",true)
           && getConfig().getInt("teleport.countdown.seconds",5)>0) {
-        beginCountdown(p,e,t);
+        beginCountdown(p,route);
       } else {
-        performTeleport(p,e.name(),e.targetOwner());
+        performTeleport(p,route);
       }
     }catch(SQLException ex){error(ex);p.sendMessage("§cWarp lookup failed.");}
   }
@@ -1155,10 +1233,10 @@ public final class WayBridge extends JavaPlugin implements Listener {
     }
   }
 
-  private void beginCountdown(Player player, Store.Entry warp, Store.Entry target) {
+  private void beginCountdown(Player player, Store.Trip route) {
     int seconds=Math.max(1,Math.min(3600,getConfig().getInt("teleport.countdown.seconds",5)));
     UUID id=player.getUniqueId();
-    PendingTeleport pending=new PendingTeleport(player.getLocation().clone(),target.owner(),warp.name(),seconds);
+    PendingTeleport pending=new PendingTeleport(player.getLocation().clone(),route,seconds);
     pendingTeleports.put(id,pending);
     showCountdown(player,seconds);
     playCountdownClick(player);
@@ -1172,7 +1250,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
       pending.remaining--;
       if(pending.remaining<=0) {
         cancelCountdown(id,null);
-        performTeleport(player,pending.warpName,pending.targetOwner);
+        performTeleport(player,pending.route);
       } else {
         showCountdown(player,pending.remaining);
         playCountdownClick(player);
@@ -1217,7 +1295,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
   private void invalidateTeleport(UUID playerId) {
     activeTeleports.remove(playerId);
     teleportOrigins.remove(playerId);
-    waybridgeTeleportEvents.remove(playerId);
+    submittedDestinations.remove(playerId);
   }
   private boolean currentTeleport(Player player, UUID token) {
     return isEnabled() && player.isOnline() && !player.isDead()
@@ -1228,122 +1306,74 @@ public final class WayBridge extends JavaPlugin implements Listener {
     invalidateTeleport(player.getUniqueId());
     player.sendMessage(message);
   }
-  private void performTeleport(Player player,String name,UUID expectedOwner) {
+  private boolean routeUsable(Player player,Store.Trip trip) throws SQLException {
+    return store.matchesTrip(trip)
+        && reconciliation.classify(trip.source())==SignReconciliationService.Condition.VALID
+        && player.hasPermission("waybridge.use") && (admin(player)||store.allowed(trip.target(),player.getUniqueId()));
+  }
+
+  private void performTeleport(Player player,Store.Trip trip) {
     if(!player.isOnline()||player.isDead())return;
     UUID playerId=player.getUniqueId();
-    if(activeTeleports.containsKey(playerId)){
-      player.sendMessage("§eYou already have a teleport pending.");return;
-    }
-    if(!player.hasPermission("waybridge.use")){player.sendMessage("§cNo permission to use WayBridge.");return;}
+    if(activeTeleports.containsKey(playerId)){player.sendMessage("§eYou already have a teleport pending.");return;}
+    UUID token=UUID.randomUUID();
     try {
-      Store.Entry target=store.target(name);
-      if(target==null||!target.owner().equals(expectedOwner)) {
-        player.sendMessage("§cThis warp's target is missing.");return;
+      if(!routeUsable(player,trip)){player.sendMessage("§cThe Warp, WarpTarget or your access has changed.");return;}
+      Location destination=trip.target().location();
+      if(destination==null || netherRoof(destination.getWorld(),destination.getBlockY())){
+        player.sendMessage("§cWarpTarget unavailable.");return;
       }
-      String targetId=store.targetId(target);
-      if(targetId==null){player.sendMessage("§cThis warp's target is missing.");return;}
-      if(!store.allowed(target,playerId)&&!admin(player)){
-        player.sendMessage("§cYou do not have permission to use this private WarpTarget.");return;
-      }
-      Location location=target.location();
-      if(location==null){player.sendMessage("§cTarget world is unavailable.");return;}
-      if(netherRoof(location.getWorld(), location.getBlockY())){
-        player.sendMessage("§cTeleportation above the Nether ceiling is not permitted.");return;
-      }
-      UUID token=UUID.randomUUID();
       activeTeleports.put(playerId,token);
       teleportOrigins.put(playerId,player.getLocation().clone());
-      // All Bukkit/SQLite access happens on the server thread, not in the future callback.
-      loadArrivalChunks(location)
-          .whenComplete((ignored, loadError) -> {
-            if(!isEnabled())return;
-            Bukkit.getScheduler().runTask(this, () -> {
-              if(!currentTeleport(player,token))return;
-              if(loadError!=null || !location.getWorld().isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4)){
-                getLogger().warning("Could not load destination chunk for warp '"+name+"': "+loadError);
-                failTeleport(player,token,"§cCould not load the destination chunk.");return;
-              }
-              try {
-                Store.Entry current=store.target(name);
-                if(current==null||!current.equals(target)||!targetId.equals(store.targetId(current))){
-                  failTeleport(player,token,"§cThis warp's target has changed or is missing.");return;
-                }
-                if(netherRoof(location.getWorld(), location.getBlockY())){
-                  failTeleport(player,token,"§cTeleportation above the Nether ceiling is not permitted.");return;
-                }
-                if(!player.hasPermission("waybridge.use")||(!store.allowed(current,playerId)&&!admin(player))){
-                  failTeleport(player,token,"§cYou no longer have permission to use this WarpTarget.");return;
-                }
-                if(!(location.getBlock().getState() instanceof Sign physical)
-                    ||!matchesRegisteredSign(physical,current)){
-                  failTeleport(player,token,"§cTarget sign is missing or has changed.");return;
-                }
-                refreshTargetSign(current);
-                Location origin=teleportOrigins.get(playerId);
-                if(origin==null || (getConfig().getBoolean("teleport.countdown.cancel-on-movement",true)
-                    && moved(origin,player.getLocation()))) {
-                  failTeleport(player,token,"§cTeleport cancelled: you moved while the destination was loading.");return;
-                }
-                Location arrival=safeArrival(location);
-                if(arrival==null){
-                  failTeleport(player,token,"§cNo safe arrival location was found near this WarpTarget.");
-                  effect(player.getLocation(),"failure");return;
-                }
-                // Final synchronous check, directly before submitting teleportAsync.
-                // The target, its UUID, permissions and standing blocks can change
-                // while candidate chunks load. This does not claim to prevent changes
-                // made externally after Paper has accepted the async teleport request.
-                Store.Entry finalTarget=store.target(name);
-                if(finalTarget==null || !finalTarget.equals(target)
-                    || !targetId.equals(store.targetId(finalTarget))
-                    || !(location.getBlock().getState() instanceof Sign finalSign)
-                    || !matchesRegisteredSign(finalSign,finalTarget)) {
-                  failTeleport(player,token,"§cThis warp's target has changed or is missing.");return;
-                }
-                if(!player.hasPermission("waybridge.use")
-                    || (!store.allowed(finalTarget,playerId) && !admin(player))) {
-                  failTeleport(player,token,"§cYou no longer have permission to use this WarpTarget.");return;
-                }
-                if (netherRoof(location.getWorld(), location.getBlockY())
-                    || netherRoof(arrival.getWorld(), arrival.getBlockY())) {
-                  failTeleport(player,token,"§cTeleportation above the Nether ceiling is not permitted.");return;
-                }
-                if (!arrivalStillSafe(arrival)) {
-                  failTeleport(player,token,"§cThe safe arrival area has changed. Teleport cancelled.");return;
-                }
-                orientTowardSign(arrival,location);
-                Location departure=player.getLocation().clone();
-                waybridgeTeleportEvents.add(playerId);
-                player.teleportAsync(arrival).whenComplete((ok,teleportError)->{
-                  if(!isEnabled())return;
-                  Bukkit.getScheduler().runTask(this,()->{
-                    if(!currentTeleport(player,token))return;
-                    invalidateTeleport(playerId);
-                    if(teleportError!=null||!Boolean.TRUE.equals(ok)){
-                      player.sendMessage("§cTeleportation failed.");return;
-                    }
-                    cooldown.put(playerId,System.currentTimeMillis());
-                    effect(departure,"teleport-departure");
-                    effect(player.getLocation(),"teleport-arrival");
-                  });
-                });
-              }catch(SQLException ex){
-                error(ex);failTeleport(player,token,"§cWarp lookup failed.");
-              }catch(RuntimeException ex){
-                getLogger().warning("Teleport validation failed for '"+name+"': "+ex);
-                failTeleport(player,token,"§cTeleportation could not be completed.");
-              }
-            });
-          });
-    }catch(SQLException ex){error(ex);player.sendMessage("§cWarp lookup failed.");}
+      loadArrivalChunks(destination).whenComplete((ignored,err)->{
+        if(!isEnabled())return;
+        Bukkit.getScheduler().runTask(this,()->{
+          if(!currentTeleport(player,token))return;
+          try {
+            if(err!=null || !destination.isChunkLoaded()){
+              failTeleport(player,token,"§cCould not load the destination chunk.");return;
+            }
+            if(!routeUsable(player,trip) || reconciliation.classify(trip.target())!=SignReconciliationService.Condition.VALID){
+              failTeleport(player,token,"§cThe Warp, WarpTarget or your access has changed.");return;
+            }
+            Location origin=teleportOrigins.get(playerId);
+            if(origin==null || (getConfig().getBoolean("teleport.countdown.cancel-on-movement",true)
+                && moved(origin,player.getLocation()))){
+              failTeleport(player,token,"§cTeleport cancelled: you moved.");return;
+            }
+            Location arrival=safeArrival(destination);
+            if(arrival==null || !arrivalStillSafe(arrival)){
+              failTeleport(player,token,"§cNo safe arrival location was found near this WarpTarget.");
+              effect(player.getLocation(),"failure");return;
+            }
+            // Candidate chunks are loaded. Commit now on the main thread so there
+            // is no second asynchronous interval after the final identity check.
+            Location departure=player.getLocation().clone();
+            submittedDestinations.put(playerId,arrival.clone());
+            boolean ok=player.teleport(arrival,PlayerTeleportEvent.TeleportCause.PLUGIN);
+            if(!currentTeleport(player,token))return;
+            invalidateTeleport(playerId);
+            if(!ok || !sameDestination(arrival,player.getLocation())){
+              player.sendMessage("§cTeleport cancelled or redirected.");return;
+            }
+            cooldown.put(playerId,System.currentTimeMillis());
+            effect(departure,"teleport-departure");
+            effect(player.getLocation(),"teleport-arrival");
+          }catch(SQLException|RuntimeException ex){
+            getLogger().warning("Warp travel failed: "+ex.getMessage());
+            failTeleport(player,token,"§cTeleportation could not be completed.");
+          }
+        });
+      });
+    }catch(SQLException|RuntimeException ex){
+      invalidateTeleport(playerId);error(ex);player.sendMessage("§cWarp lookup failed.");
+    }
   }
-  private boolean matchesRegisteredSign(Sign sign,Store.Entry entry) {
-    var plain=net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText();
-    var front=sign.getSide(org.bukkit.block.sign.Side.FRONT);
-    return targetHeader(plain.serialize(front.line(0)).trim())
-        && plain.serialize(front.line(1)).trim().equalsIgnoreCase(entry.name());
+
+  private static boolean sameDestination(Location a,Location b) {
+    return a!=null && b!=null && a.getWorld()==b.getWorld() && a.distanceSquared(b)<1.0e-8;
   }
-  @EventHandler public void countdownMove(PlayerMoveEvent event) {
+  @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void countdownMove(PlayerMoveEvent event) {
     if(!getConfig().getBoolean("teleport.countdown.cancel-on-movement",true))return;
     UUID id=event.getPlayer().getUniqueId();
     PendingTeleport pending=pendingTeleports.get(id);
@@ -1351,12 +1381,12 @@ public final class WayBridge extends JavaPlugin implements Listener {
       cancelCountdown(id,event.getPlayer(),"§cTeleport cancelled: you moved.");
     Location origin=teleportOrigins.get(id);
     if(origin!=null&&event.getTo()!=null&&moved(origin,event.getTo())
-        && !waybridgeTeleportEvents.contains(id)){
+        && !sameDestination(submittedDestinations.get(id),event.getTo())){
       invalidateTeleport(id);
       event.getPlayer().sendMessage("§cTeleport cancelled: you moved.");
     }
   }
-  @EventHandler(ignoreCancelled=true) public void countdownDamage(EntityDamageEvent event) {
+  @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void countdownDamage(EntityDamageEvent event) {
     if(event.getEntity() instanceof Player player && getConfig().getBoolean("teleport.countdown.cancel-on-damage",true)) {
       cancelCountdown(player.getUniqueId(),player,"§cTeleport cancelled: you took damage.");
       if(activeTeleports.containsKey(player.getUniqueId())) {
@@ -1370,15 +1400,13 @@ public final class WayBridge extends JavaPlugin implements Listener {
   }
   @EventHandler public void countdownQuit(PlayerQuitEvent event) {invalidateTeleport(event.getPlayer().getUniqueId());cancelCountdown(event.getPlayer().getUniqueId(),null);privacySelections.remove(event.getPlayer().getUniqueId());relinkSelections.remove(event.getPlayer().getUniqueId());}
   @EventHandler public void countdownDeath(PlayerDeathEvent event) {invalidateTeleport(event.getEntity().getUniqueId());cancelCountdown(event.getEntity().getUniqueId(),null);}
-  @EventHandler(ignoreCancelled=true) public void countdownOtherTeleport(PlayerTeleportEvent event) {
+  @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void countdownOtherTeleport(PlayerTeleportEvent event) {
     // Do not let a countdown complete after another plugin teleports the player.
     if(pendingTeleports.containsKey(event.getPlayer().getUniqueId()))
       cancelCountdown(event.getPlayer().getUniqueId(),event.getPlayer(),"§cTeleport cancelled: your location changed.");
-    // Invalidate pending async chunk loads when another plugin teleports the player.
-    // Ignore WayBridge's own teleport, which completes through teleportAsync.
-    if(activeTeleports.containsKey(event.getPlayer().getUniqueId())
-        && !waybridgeTeleportEvents.contains(event.getPlayer().getUniqueId()))
-      invalidateTeleport(event.getPlayer().getUniqueId());
+    UUID id=event.getPlayer().getUniqueId();
+    if(activeTeleports.containsKey(id) && !(event.getCause()==PlayerTeleportEvent.TeleportCause.PLUGIN
+        && sameDestination(submittedDestinations.get(id),event.getTo())))invalidateTeleport(id);
   }
   @EventHandler(ignoreCancelled=true) public void explode(BlockExplodeEvent event){event.blockList().removeIf(b->at(b)!=null||supportsRegisteredSign(b));}
   @EventHandler(ignoreCancelled=true) public void entityExplode(org.bukkit.event.entity.EntityExplodeEvent event){event.blockList().removeIf(b->at(b)!=null||supportsRegisteredSign(b));}
@@ -1394,7 +1422,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
         Block support=signSupport(event.getBlock());
         // Let vanilla detach a sign whose support has vanished. Otherwise
         // preserve the existing registered-sign protection.
-        if(support!=null && support.getType().isAir())
+        if(support==null || support.getType().isAir())
           queueReconciliation(event.getBlock(),"missing support physics");
         else event.setCancelled(true);
       }
@@ -1403,9 +1431,6 @@ public final class WayBridge extends JavaPlugin implements Listener {
   @EventHandler public void chunk(ChunkLoadEvent event){
     if(reconciliation!=null)reconciliation.onChunkLoad(event.getWorld().getUID(),event.getChunk().getX(),event.getChunk().getZ());
     ChunkKey key=new ChunkKey(event.getWorld().getUID(),event.getChunk().getX(),event.getChunk().getZ());
-    if(queuedRefreshChunks.add(key))pendingRefreshChunks.addLast(key);
-    // Reconcile important target updates separately from the bounded cosmetic
-    // refresh queue; this does not load any additional chunks.
-    if(!dirtyTargets.isEmpty())Bukkit.getScheduler().runTask(this,()->refreshDirtyTargetsInChunk(key));
+    pendingRefreshChunks.put(key,0L);
   }
 }

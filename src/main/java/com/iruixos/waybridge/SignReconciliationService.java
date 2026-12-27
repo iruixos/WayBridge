@@ -59,7 +59,7 @@ final class SignReconciliationService {
       if(snapshot==null)return;
       String key=snapshot.position();
       if(pending.containsKey(key))return;
-      String id=store.targetId(snapshot);
+      String id=store.cleanupIdentity(snapshot);
       Pending request=new Pending(snapshot,id,reason,0);
       pending.put(key,request);
       Bukkit.getScheduler().runTaskLater(plugin,()->checkPending(key,request),3L);
@@ -100,7 +100,7 @@ final class SignReconciliationService {
     World world=Bukkit.getWorld(snapshot.world());
     if(world==null)return false;
     Store.Entry current=store.at(world.getBlockAt(snapshot.x(),snapshot.y(),snapshot.z()).getLocation());
-    if(current==null||!current.equals(snapshot)||!Objects.equals(expectedId,store.targetId(current))
+    if(current==null||!current.equals(snapshot)||!Objects.equals(expectedId,store.cleanupIdentity(current))
         ||classify(current)!=Condition.MISSING)return false;
     store.remove(current);
     reportedMissing.remove(snapshot.position());
@@ -118,16 +118,7 @@ final class SignReconciliationService {
       Block neighbour=support.getRelative(face);
       if(!neighbour.getWorld().isChunkLoaded(neighbour.getX()>>4,neighbour.getZ()>>4))continue;
       if(!(neighbour.getState() instanceof Sign))continue;
-      var data=neighbour.getBlockData();
-      String type=neighbour.getType().name();
-      boolean attached=false;
-      if(type.contains("WALL_")&&data instanceof org.bukkit.block.data.Directional directional)
-        attached=neighbour.getRelative(directional.getFacing().getOppositeFace()).equals(support);
-      else if(type.contains("HANGING_SIGN")&&!type.contains("WALL_"))
-        attached=neighbour.getRelative(org.bukkit.block.BlockFace.UP).equals(support);
-      else if(type.endsWith("_SIGN")&&!type.contains("WALL_")&&!type.contains("HANGING_"))
-        attached=neighbour.getRelative(org.bukkit.block.BlockFace.DOWN).equals(support);
-      if(attached)queue(neighbour,reason);
+      if(WayBridge.attachedTo(neighbour,support))queue(neighbour,reason);
     }
   }
 

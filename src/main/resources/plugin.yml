@@ -1,11 +1,11 @@
 name: WayBridge
-version: 1.0.7
+version: 1.0.11
 main: com.iruixos.waybridge.WayBridge
 api-version: '26.3'
 author: iruixos
 website: https://help.iruixos.com
 description: Protected sign-based travel with persistent targets and links.
-softdepend: [WorldGuard]
+softdepend: [WorldGuard, MarkAndMantle]
 commands:
   waybridge:
     description: WayBridge information and administration

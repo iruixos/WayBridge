@@ -58,7 +58,7 @@ final class Repair {
     List<Candidate> results=new ArrayList<>();
     for(Store.Entry entry:store.all()){
       SignReconciliationService.Condition state=check(entry);
-      String id=store.targetId(entry);
+      String id=store.cleanupIdentity(entry);
       results.add(new Candidate(entry,id,state));
     }
     lastScan=List.copyOf(results);
@@ -105,7 +105,7 @@ final class Repair {
       if(candidate.entry().location()==null){skipped++;continue;}
       Store.Entry current=store.at(candidate.entry().location());
       if(current!=null&&current.equals(candidate.entry())
-          &&java.util.Objects.equals(store.targetId(current),candidate.targetId())
+          &&java.util.Objects.equals(store.cleanupIdentity(current),candidate.targetId())
           &&check(current)==SignReconciliationService.Condition.MISSING)eligible.add(current);
       else skipped++;
     }
@@ -120,7 +120,7 @@ final class Repair {
       Store.Entry current=store.at(entry.location());
       Candidate original=preview.missing().stream().filter(c->c.entry().equals(entry)).findFirst().orElse(null);
       if(current==null||!current.equals(entry)||original==null
-          ||!java.util.Objects.equals(store.targetId(current),original.targetId())
+          ||!java.util.Objects.equals(store.cleanupIdentity(current),original.targetId())
           ||check(current)!=SignReconciliationService.Condition.MISSING){skipped++;continue;}
       if(reconciliation.cleanupIfMissing(current, original.targetId(), null))removed++;
       else skipped++;

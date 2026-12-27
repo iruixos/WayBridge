@@ -86,7 +86,18 @@ final class Migration {
   private static final Pattern REGION=Pattern.compile("r\\.(-?\\d+)\\.(-?\\d+)\\.mca");
   private static final PlainTextComponentSerializer PLAIN=PlainTextComponentSerializer.plainText();
 
-  Migration(WayBridge plugin,Store store){this.plugin=plugin;this.store=store;this.rollback=new Rollback(plugin,store);loadDetectionIndex();}
+  private final MigrationRecovery recovery;
+  Migration(WayBridge plugin,Store store){
+    this.plugin=plugin;
+    this.store=store;
+    this.recovery=new MigrationRecovery(plugin,store);
+    this.rollback=new Rollback(plugin,store,recovery);
+    loadDetectionIndex();
+  }
+  boolean holdsRender(String position){return recovery.holds(position);}
+  void resumeJournals(){recovery.resume(backupRoot());}
+  private Path backupRoot(){return plugin.getDataFolder().toPath().resolve("migration-backups");}
+
   private void loadDetectionIndex(){
     String configured=plugin.getConfig().getString("migration.signwarpx-database","plugins/SignWarpX/database/data.db");
     File file=new File(configured);
@@ -211,6 +222,18 @@ final class Migration {
   }
   private void menu(CommandSender sender,int requestedPage){wizard(sender);}
   void command(CommandSender sender,String[] args){
+    if(recovery.busy()){say(sender,"Migration validation or recovery is running. See the console for its outcome.");return;}
+    if(args.length==2&&args[0].equalsIgnoreCase("recover")){
+      if(!sender.hasPermission("waybridge.admin")||!args[1].matches("[0-9]{10,20}")){say(sender,"Invalid recovery request.");return;}
+      Path dir=backupRoot().resolve(args[1]);
+      if(!Files.exists(dir.resolve(MigrationJournal.PLAN))||MigrationJournal.marked(dir,MigrationJournal.RESTORED)
+          ||MigrationJournal.marked(dir,MigrationJournal.IMPORTED)&&!MigrationJournal.marked(dir,MigrationJournal.UNDO)){
+        say(sender,"This session has no interrupted operation.");return;
+      }
+      recovery.process(dir,MigrationJournal.marked(dir,MigrationJournal.UNDO),false,sender,
+        ()->say(sender,"Recovered "+args[1]),ex->say(sender,"Recovery paused: "+ex.getMessage()));
+      return;
+    }
     if(args.length>0 && args[0].equalsIgnoreCase("rollback")){rollback.command(sender,java.util.Arrays.copyOfRange(args,1,args.length));return;}
     if(args.length==0){wizard(sender);return;}
     if(args[0].equalsIgnoreCase("ui")){
@@ -528,108 +551,91 @@ final class Migration {
     bar.name(Component.text("WayBridge ",NamedTextColor.AQUA).append(Component.text("— "+completed+" / "+queue.size()+" chunks ("+(int)(progress*100)+"%)",NamedTextColor.DARK_PURPLE)));
   }
   private void hide(){if(bar!=null){Player p=viewer==null?null:Bukkit.getPlayer(viewer);if(p!=null)p.hideBossBar(bar);bar=null;}}
-  void stop(){scanGeneration++;enumerationCancelled.set(true);scanning=false;enumerating=false;if(ticker!=null)ticker.cancel();hide();}
+  void stop(){recovery.stop();scanGeneration++;enumerationCancelled.set(true);scanning=false;enumerating=false;if(ticker!=null)ticker.cancel();hide();}
+  private record Destination(String name,UUID owner,UUID world,String id,boolean privacy) {}
   private void apply(CommandSender sender){
-    if(scanning||enumerating){say(sender,"Wait until scanning completes before applying.");return;}
-    if(plugin.getServer().getPluginManager().isPluginEnabled("SignWarpX")){say(sender,"Disable SignWarpX before applying migration; both plugins must not manage the same signs.");return;}
-    if(!scanFinished){say(sender,"Complete a discovery scan before applying.");return;}
-    if(candidates.isEmpty()){say(sender,"No candidates found. Run a scan first.");return;}
-    List<Candidate> targets=candidates.values().stream().filter(c->c.kind().equals("TARGET")).sorted(Comparator.comparing(Candidate::name)).toList();
-    List<Candidate> links=candidates.values().stream().filter(c->c.kind().equals("WARP")).toList();
-    // Preflight every candidate before writing a single block or registration.
-    Set<String> targetNames=new HashSet<>();
-    int conflicts=0;
-    for(Candidate candidate:targets){
-      String key=candidate.name().toLowerCase(Locale.ROOT);
-      if(!targetNames.add(key))conflicts++;
-      if(candidate.owner()==null)conflicts++;
-    }
-    for(Candidate candidate:candidates.values()){
-      Location loc=candidate.location();
-      if(loc==null || !loc.isChunkLoaded()){conflicts++;continue;}
-      if(!(loc.getBlock().getState() instanceof Sign sign) || !looksLegacy(sign)){conflicts++;continue;}
-      String header=PLAIN.serialize(sign.getSide(Side.FRONT).line(0)).trim();
-      boolean targetHeader=header.equalsIgnoreCase("[WPT]")||header.equalsIgnoreCase("[WarpTarget]");
-      if(targetHeader!=candidate.kind().equals("TARGET") || !PLAIN.serialize(sign.getSide(Side.FRONT).line(1)).trim().equalsIgnoreCase(candidate.name())){conflicts++;continue;}
-      try{
-        if(store.at(loc)!=null){conflicts++;continue;}
-        if(candidate.kind().equals("TARGET") && store.target(candidate.name())!=null)conflicts++;
-        UUID claimed=store.claim(candidate.name());
-        if(candidate.kind().equals("TARGET") && claimed!=null && !claimed.equals(candidate.owner()))conflicts++;
-        if(candidate.kind().equals("WARP") && !targetNames.contains(candidate.name().toLowerCase(Locale.ROOT)) && store.target(candidate.name())==null)conflicts++;
-      }catch(SQLException ex){conflicts++;}
-    }
-    if(conflicts>0){say(sender,"Migration aborted: "+conflicts+" conflicts or stale/unverifiable signs. Rescan and resolve them before applying; no signs were modified.");return;}
-    File backupDir=new File(plugin.getDataFolder(),"migration-backups/"+Instant.now().toEpochMilli());
-    if(!backupDir.mkdirs()){say(sender,"Could not create backup directory; migration aborted.");return;}
-    try{store.backup(new File(backupDir,"waybridge-before.db"));}
-    catch(SQLException ex){say(sender,"Database backup failed; migration aborted: "+ex.getMessage());return;}
-    // Log original sign lines BEFORE touching world blocks, allowing manual restoration.
-    Path log=backupDir.toPath().resolve("migration-journal.tsv");
-    try{Files.writeString(log,"# WayBridge migration journal: position, state, original front/back Adventure JSON (Base64 UTF-8)\n",StandardOpenOption.CREATE_NEW);}catch(IOException ex){say(sender,"Cannot create recovery journal; migration aborted: "+ex.getMessage());return;}
-    int imported=0,skipped=0;
-    List<Candidate> successfullyApplied=new ArrayList<>();
-    List<Candidate> ordered=new ArrayList<>(targets);ordered.addAll(links);
-    for(Candidate candidate:ordered){
-      Location loc=candidate.location();if(loc==null){skipped++;continue;}
-      Block block=loc.getBlock();if(!(block.getState() instanceof Sign sign)){skipped++;continue;}
-      if(!looksLegacy(sign)){skipped++;continue;}
-      String actualHeader=PLAIN.serialize(sign.getSide(Side.FRONT).line(0)).trim();
-      boolean actualTarget=actualHeader.equalsIgnoreCase("[WPT]")||actualHeader.equalsIgnoreCase("[WarpTarget]");
-      if(actualTarget!=candidate.kind().equals("TARGET")){skipped++;continue;}
-      if(!PLAIN.serialize(sign.getSide(Side.FRONT).line(1)).trim().equalsIgnoreCase(candidate.name())){skipped++;continue;}
-      try{
-        if(store.at(loc)!=null){skipped++;continue;}
-        if(candidate.kind().equals("TARGET")&&candidate.owner()==null){skipped++;continue;}
-        Store.Entry target=store.target(candidate.name());
-        if(candidate.kind().equals("TARGET") && (target!=null || (store.claim(candidate.name())!=null&&!store.claim(candidate.name()).equals(candidate.owner())))){skipped++;continue;}
-        if(candidate.kind().equals("WARP")&&target==null){skipped++;continue;}
-        UUID effectiveOwner=candidate.kind().equals("WARP")?target.owner():candidate.owner();
-        StringBuilder before=new StringBuilder(candidate.key()).append("\tPREPARED");
-        for(Side side:List.of(Side.FRONT,Side.BACK))for(int line=0;line<4;line++){
-          String json=GsonComponentSerializer.gson().serialize(sign.getSide(side).line(line));
-          before.append('\t').append(Base64.getEncoder().encodeToString(json.getBytes(StandardCharsets.UTF_8)));
-        }
-        Files.writeString(log,before+System.lineSeparator(),StandardOpenOption.APPEND);
-        Store.Entry entry=new Store.Entry(candidate.kind(),candidate.name(),effectiveOwner,candidate.world(),candidate.x(),candidate.y(),candidate.z(),candidate.kind().equals("TARGET")?null:target.owner());
-        store.add(entry);
-        if(candidate.kind().equals("TARGET") && (bestEffort || sourcePrivacy.getOrDefault(candidate.name().toLowerCase(Locale.ROOT),false)))store.setPrivate(entry,true);
-
-        sign.getSide(Side.FRONT).line(0,Component.text(
-            (actualHeader.equalsIgnoreCase("[WP]")||actualHeader.equalsIgnoreCase("[WPT]"))
-                ?actualHeader:(candidate.kind().equals("TARGET")?"[WarpTarget]":"[Warp]")));
-        sign.update(true,false);
-        plugin.write(entry);plugin.refresh(entry.name(),effectiveOwner);
-        Files.writeString(log,candidate.key()+"\tAPPLIED"+System.lineSeparator(),StandardOpenOption.APPEND);imported++;successfullyApplied.add(candidate);
-      }catch(SQLException|IOException ex){plugin.getLogger().warning("Migration skipped "+candidate.key()+": "+ex.getMessage());skipped++;}
-    }
-    // Capture the final post-migration state, not an intermediate target link count.
-    // The rollback wizard refuses journals without this committed manifest.
-    try {
-      Path manifest=backupDir.toPath().resolve("rollback-manifest.tsv");
-      List<String> lines=new ArrayList<>();
-      lines.add("# WayBridge rollback manifest v1: position, target-id, final sign front/back JSON");
-      for(Candidate candidate:successfullyApplied){
-        Location loc=candidate.location();
-        if(loc==null||!(loc.getBlock().getState() instanceof Sign sign))throw new IOException("Missing migrated sign "+candidate.key());
-        Store.Entry entry=store.at(loc);
-        if(entry==null)throw new IOException("Missing migrated registration "+candidate.key());
-        String id=store.targetId(entry);
-        if(id==null)throw new IOException("Missing target identity "+candidate.key());
-        StringBuilder line=new StringBuilder(candidate.key()).append('\t').append(id);
-        for(Side side:List.of(Side.FRONT,Side.BACK))for(int i=0;i<4;i++){
-          String json=GsonComponentSerializer.gson().serialize(sign.getSide(side).line(i));
-          line.append('\t').append(Base64.getEncoder().encodeToString(json.getBytes(StandardCharsets.UTF_8)));
-        }
-        lines.add(line.toString());
+    if(!scanFinished||scanning||enumerating||candidates.isEmpty()){say(sender,"Complete discovery first.");return;}
+    try{
+      if(recovery.hasPending()||!recovery.pending(backupRoot()).isEmpty()){
+        say(sender,"Finish the interrupted migration or rollback before starting another.");return;
       }
-      lines.add("COMPLETE\t"+successfullyApplied.size());
-      Files.write(manifest,lines,StandardCharsets.UTF_8,StandardOpenOption.CREATE_NEW);
-    }catch(Exception ex){plugin.getLogger().severe("Could not finalize rollback manifest: "+ex.getMessage());say(sender,"WARNING: Automatic rollback is unavailable for this migration; retain the backups and journal.");}
-    if(skipped>0)say(sender,"Partial migration: retain the journal and database backup; do not delete them. Re-running will skip existing registrations.");
-    say(sender,"Migration finished: "+imported+" signs imported; "+skipped+" skipped. Backups: "+backupDir);
-    if(bestEffort&&skipped>0)say(sender,"Some signs were skipped because their original owner could not be verified or their target was unavailable.");
-    say(sender,"Imported signs are immediately active; no reload or restart needed.");
-    applied=true;advanceWizard();wizard(sender);
+    }catch(IOException ex){say(sender,"Cannot inspect existing migration journals: "+ex.getMessage());return;}
+    if(plugin.getServer().getPluginManager().isPluginEnabled("SignWarpX")){say(sender,"Disable SignWarpX before importing.");return;}
+    List<Candidate> ordered=new ArrayList<>(candidates.values());
+    ordered.sort(Comparator.comparing((Candidate c)->!c.kind().equals("TARGET"))
+      .thenComparing(Candidate::world).thenComparingInt(c->c.x()>>4).thenComparingInt(c->c.z()>>4).thenComparing(Candidate::key));
+    // A deferred target cannot supply an identity for a connecting legacy sign.
+    Set<String> protectedTargets = new HashSet<>();
+    int discovered = ordered.size();
+    ordered.removeIf(c -> {
+      World world = Bukkit.getWorld(c.world());
+      if (world == null || !plugin.mamProtected(world, c.x(), c.y(), c.z())) return false;
+      if (c.kind().equals("TARGET")) protectedTargets.add(c.name().toLowerCase(Locale.ROOT));
+      return true;
+    });
+    ordered.removeIf(c -> protectedTargets.contains(c.name().toLowerCase(Locale.ROOT)));
+    if (ordered.size() != discovered)
+      say(sender,"Deferred "+(discovered-ordered.size())+" protected or dependent signs. Rescan after protection clears.");
+    if (ordered.isEmpty()) return;
+    Map<String,Destination> destinations=new HashMap<>();
+    Map<String,Integer> linkCounts=new HashMap<>();
+    for(Candidate c:ordered){
+      String key=c.name().toLowerCase(Locale.ROOT);
+      if(c.kind().equals("TARGET")){
+        if(c.owner()==null||destinations.containsKey(key)){say(sender,"Ambiguous or ownerless target: "+c.name());return;}
+        destinations.put(key,new Destination(c.name(),c.owner(),c.world(),UUID.randomUUID().toString(),
+            bestEffort||sourcePrivacy.getOrDefault(key,false)));
+      }else linkCounts.merge(key,1,Integer::sum);
+    }
+    List<MigrationJournal.Member> rows=new ArrayList<>();
+    recovery.startPlanning();
+    say(sender,"Rechecking candidate chunks and sign text. Existing terrain only.");
+    recovery.chunks.run(ordered,c->new MigrationChunks.Key(c.world(),c.x()>>4,c.z()>>4),c->{
+      String key=c.name().toLowerCase(Locale.ROOT);
+      Location loc=c.location();
+      if(loc==null||!loc.isChunkLoaded()||!(loc.getBlock().getState() instanceof Sign sign)||!looksLegacy(sign))
+        throw new IOException("Candidate sign changed at "+c.key());
+      String header=PLAIN.serialize(sign.getSide(Side.FRONT).line(0)).trim();
+      if(!WayBridge.matchesHeader(header,c.kind())||!PLAIN.serialize(sign.getSide(Side.FRONT).line(1)).trim().equalsIgnoreCase(c.name())||store.at(loc)!=null)
+        throw new IOException("Candidate no longer matches at "+c.key());
+      boolean target=c.kind().equals("TARGET");
+      if(target){
+        UUID claim=store.claim(c.name());
+        if(store.target(c.name())!=null||claim!=null&&!claim.equals(c.owner()))throw new IOException("Already claimed: "+c.name());
+      }
+      Destination d=destinations.get(key);
+      if(d==null){
+        Store.Entry live=store.target(c.name());
+        if(live==null)throw new IOException("Destination missing for "+c.name());
+        d=new Destination(live.name(),live.owner(),live.world(),store.targetId(live),store.isPrivate(live));
+        destinations.put(key,d);
+      }
+      var owner=Bukkit.getOfflinePlayer(d.owner());
+      var world=Bukkit.getWorld(d.world());
+      int count=linkCounts.getOrDefault(key,0);
+      String displayHeader=(header.equalsIgnoreCase("[WP]")||header.equalsIgnoreCase("[WPT]"))?header:target?"[WarpTarget]":"[Warp]";
+      var front=MigrationJournal.renderFront(displayHeader,c.name(),java.util.Objects.requireNonNullElse(owner.getName(),"Unknown"),
+          target,count,!target||count>0,d.privacy(),world==null?"World unavailable":world.getName());
+      List<String> before=MigrationJournal.lines(sign);
+      List<String> after=new ArrayList<>(before);
+      for(int i=0;i<4;i++)after.set(i,GsonComponentSerializer.gson().serialize(front.get(i)));
+      Store.Entry e=new Store.Entry(c.kind(),c.name(),d.owner(),c.world(),c.x(),c.y(),c.z(),target?null:d.owner());
+      rows.add(new MigrationJournal.Member(e,UUID.randomUUID().toString(),d.id(),d.privacy(),sign.getBlockData().getAsString(),before,after));
+    },()->{
+      recovery.endPlanning();
+      Path dir=backupRoot().resolve(Long.toString(Instant.now().toEpochMilli()));
+      try{
+        Files.createDirectories(backupRoot()); Files.createDirectory(dir);
+        store.backup(dir.resolve("waybridge-before.db").toFile());
+        MigrationJournal.save(dir,rows);
+        recovery.process(dir,false,false,sender,()->{
+          applied=true;advanceWizard();
+          say(sender,"Migration complete: "+rows.size()+" signs. Recovery session "+dir.getFileName()+".");wizard(sender);
+        },ex->{
+          plugin.getLogger().warning("Migration paused for "+dir.getFileName()+": "+ex.getMessage());
+          say(sender,"Migration paused: "+ex.getMessage()+". Resolve the conflict then run /waybridge migrate recover "+dir.getFileName()+".");
+        });
+      }catch(Exception ex){say(sender,"Cannot prepare migration: "+ex.getMessage());}
+    },ex->{recovery.endPlanning();say(sender,"Migration preflight stopped: "+ex.getMessage());});
   }
 }
