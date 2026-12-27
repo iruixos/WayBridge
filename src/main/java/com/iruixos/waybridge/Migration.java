@@ -2,8 +2,6 @@ package com.iruixos.waybridge;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer;
@@ -20,8 +18,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import net.kyori.adventure.bossbar.BossBar;
 import net.kyori.adventure.text.Component;
@@ -48,19 +44,18 @@ final class Migration {
     Location location() { World w=Bukkit.getWorld(world);return w==null?null:new Location(w,x,y,z); }
     String key() { return world+":"+x+":"+y+":"+z; }
   }
-  private record ChunkPos(UUID world, int x, int z) {}
   private final WayBridge plugin;
   private final Store store;
   private SignWarpSource source;
   private File scannedFile;
   private final Map<String,Candidate> candidates = new HashMap<>();
-  private final AtomicBoolean enumerationCancelled=new AtomicBoolean();
-  private List<ChunkPos> queue=List.of();
-  private int index;
-  private int completed;
+  private AtomicBoolean enumerationCancelled = new AtomicBoolean();
+  private ScanQueue queue = new ScanQueue();
+  private long completed;
+  private boolean loadedOnly;
+  private CommandSender consoleViewer;
   private int pending;
   private long scanGeneration;
-  private final Set<String> inFlight = new HashSet<>();
   private boolean scanning;
   private boolean enumerating;
   private long started;
@@ -72,9 +67,8 @@ final class Migration {
   private BossBar bar;
   private BukkitTask ticker;
   private String sourceMessage="Not inspected";
-  private int failures;
+  private long failures;
   private boolean bestEffort;
-  private static final Pattern REGION=Pattern.compile("r\\.(-?\\d+)\\.(-?\\d+)\\.mca");
   private static final PlainTextComponentSerializer PLAIN=PlainTextComponentSerializer.plainText();
 
   private final MigrationRecovery recovery;
@@ -222,9 +216,12 @@ final class Migration {
     action(sender,"Scan entire world","/waybridge migrate signwarpx scan all","Includes unloaded chunks; confirmation required");
     action(sender,"Back","/waybridge migrate back","Choose another source plugin");
   }
-  private void menu(CommandSender sender,int requestedPage){wizard(sender);}
   void command(CommandSender sender,String[] args){
     if(recovery.busy()){say(sender,"Migration validation or recovery is running. See the console for its outcome.");return;}
+    if ((scanning || enumerating) && args.length > 0
+        && (args[0].equalsIgnoreCase("recover") || args[0].equalsIgnoreCase("rollback"))) {
+      say(sender,"Finish or cancel discovery before starting recovery."); return;
+    }
     if(args.length==2&&args[0].equalsIgnoreCase("recover")){
       if(!sender.hasPermission("waybridge.admin")||!args[1].matches("[0-9]{10,20}")){say(sender,"Invalid recovery request.");return;}
       Path dir=backupRoot().resolve(args[1]);
@@ -264,12 +261,10 @@ final class Migration {
     }
     if(args[0].equalsIgnoreCase("back")||args[0].equalsIgnoreCase("reset")){
       if(scanning||enumerating){say(sender,"Cancel the active scan first.");return;}
-      selectedProvider=null;scanFinished=false;reviewReady=false;applied=false;confirmUntil=0;
+      candidates.clear();selectedProvider=null;scanFinished=false;reviewReady=false;applied=false;confirmUntil=0;
       wizardOwner=null;newWizardSession();wizard(sender);return;
     }
     if(args[0].equalsIgnoreCase("signwarpx") && (args.length==1 || args[1].equalsIgnoreCase("help"))){
-      int page=1;
-      if(args.length>=3)try{page=Integer.parseInt(args[2]);}catch(NumberFormatException ignored){}
       wizard(sender);return;
     }
     if(args[0].equalsIgnoreCase("next")){
@@ -283,7 +278,10 @@ final class Migration {
     if(args[0].equalsIgnoreCase("status")){status(sender);wizard(sender);return;}
     if(args[0].equalsIgnoreCase("cancel")){
       enumerationCancelled.set(true);scanning=false;enumerating=false;scanGeneration++;confirmUntil=0;reviewReady=false;advanceWizard();
-      if(ticker!=null){ticker.cancel();ticker=null;}if(queue!=null&&!queue.isEmpty())plugin.getLogger().info("Migration scan cancelled: "+completed+" / "+queue.size()+" chunks processed.");hide();queue=List.of();scanFinished=false;say(sender,"Scan cancelled. No signs modified.");wizard(sender);return;
+      if (ticker != null) { ticker.cancel(); ticker = null; }
+      if (!queue.isEmpty()) plugin.getLogger().info("Migration scan cancelled. " + completed + " of " + queue.total() + " chunks processed.");
+      hide(); queue = new ScanQueue(); consoleViewer = null; candidates.clear(); scanFinished = false;
+      say(sender,"Scan cancelled. No signs modified."); wizard(sender); return;
     }
     if(args[0].equalsIgnoreCase("confirm")){
       if(!(sender instanceof Player p) || !p.getUniqueId().equals(confirmer) || System.currentTimeMillis()>confirmUntil){say(sender,"No pending full-scan confirmation. Use /waybridge migrate signwarpx scan all.");return;}
@@ -310,7 +308,7 @@ final class Migration {
               .append(Component.text("[Cancel]",NamedTextColor.DARK_PURPLE)
                   .clickEvent(ClickEvent.runCommand(uiCommand("/waybridge migrate cancel")))));return;
         }
-        scanLoaded(sender);scanFinished=true;advanceWizard();wizard(sender);return;
+        scanLoaded(sender); return;
       }
       if(args[1].equalsIgnoreCase("apply")){
         if(!scanFinished || !reviewReady || scanning || enumerating){say(sender,"Complete Step 3 and select Continue to Review before applying.");wizard(sender);return;}
@@ -372,93 +370,134 @@ final class Migration {
     OfflinePlayer player = Bukkit.getOfflinePlayerIfCached(creator);
     return player != null && (player.hasPlayedBefore() || player.isOnline()) ? player.getUniqueId() : null;
   }
-  private void scanLoaded(CommandSender sender){
-    for(World world:Bukkit.getWorlds())for(Chunk chunk:world.getLoadedChunks())inspect(chunk);
-    say(sender,"Loaded-chunk scan complete. "+summary());
-  }
-  private void startFull(Player p){
-    enumerating=true;enumerationCancelled.set(false);viewer=p.getUniqueId();started=System.currentTimeMillis();lastConsoleProgress=started;bossBarTick=0;
-    plugin.getLogger().info("Migration full-world scan: enumerating existing region chunks (initiated by "+p.getName()+").");
-    final long generation=++scanGeneration;
-    say(p,"Enumerating existing region-file chunks; the blue progress bar will appear when enumeration finishes.");
-    // Region-file header enumeration happens off-thread. Never access Bukkit block states here.
-    List<World> worlds=new ArrayList<>(Bukkit.getWorlds());
-    CompletableFuture.supplyAsync(()->{
-      List<ChunkPos> found=new ArrayList<>();
-      for(World world:worlds){
-        if(enumerationCancelled.get())break;
-        Path region=world.getWorldFolder().toPath().resolve("region");
-        if(!Files.isDirectory(region))continue;
-        try(var paths=Files.list(region)){
-          for(Path path:paths.filter(f->REGION.matcher(f.getFileName().toString()).matches()).toList()){
-            if(enumerationCancelled.get())break;
-            Matcher matcher=REGION.matcher(path.getFileName().toString());if(!matcher.matches())continue;
-            int rx=Integer.parseInt(matcher.group(1)),rz=Integer.parseInt(matcher.group(2));
-            try(var input=Files.newInputStream(path)){
-              byte[] header=input.readNBytes(4096);if(header.length!=4096)continue;
-              ByteBuffer data=ByteBuffer.wrap(header).order(ByteOrder.BIG_ENDIAN);
-              for(int slot=0;slot<1024;slot++){
-                int location=data.getInt(slot*4);
-                if((location>>>8)!=0&&(location&255)!=0)
-                  found.add(new ChunkPos(world.getUID(),rx*32+(slot&31),rz*32+(slot>>5)));
-              }
-            }catch(IOException ex){plugin.getLogger().warning("Cannot inspect region "+path+": "+ex.getMessage());}
-          }
-        }catch(IOException ex){plugin.getLogger().warning("Cannot list regions in "+region+": "+ex.getMessage());}
-      }
-      return found;
-    }).whenComplete((found,error)->Bukkit.getScheduler().runTask(plugin,()->{
-      if(!enumerating || generation!=scanGeneration)return;
-      enumerating=false;
-      if(error!=null){say(p,"Region enumeration failed: "+error.getMessage());plugin.getLogger().warning("Migration region enumeration failed: "+error);return;}
-      queue=found;index=0;completed=0;pending=0;inFlight.clear();scanning=true;lastConsoleProgress=System.currentTimeMillis();show(p);
-      plugin.getLogger().info("Migration full-world scan started: "+queue.size()+" existing chunks across "+worlds.size()+" loaded worlds.");
-      say(p,"Scanning "+queue.size()+" existing chunks. Use /waybridge migrate to view progress.");
-      ticker=Bukkit.getScheduler().runTaskTimer(plugin,this::tick,1L,1L);
-    }));
-  }
-  private void tick(){
-    if(!scanning)return;
-    reportConsoleProgress(false);
-    int budget=Math.max(1,Math.min(16,plugin.getConfig().getInt("migration.scan.chunks-per-tick",2)));
-    int limit=Math.max(1,Math.min(32,plugin.getConfig().getInt("migration.scan.max-concurrent-chunk-loads",4)));
-    final long generation=scanGeneration;
-    for(int i=0;i<budget && index<queue.size() && pending<limit;i++){
-      ChunkPos pos=queue.get(index++);World world=Bukkit.getWorld(pos.world());
-      if(world==null){failures++;completed++;continue;}
-      // Paper loads chunks asynchronously; block-state inspection runs on the main thread.
-      pending++;
-      String requestKey=pos.world()+":"+pos.x()+":"+pos.z();
-      inFlight.add(requestKey);
-      boolean wasLoaded=world.isChunkLoaded(pos.x(),pos.z());
-      world.getChunkAtAsync(pos.x(),pos.z(),false).whenComplete((chunk,err)->{
-        if(!plugin.isEnabled())return;
-        Bukkit.getScheduler().runTask(plugin,()->{
-          if(generation!=scanGeneration || !scanning)return;
-          try {
-            if(err!=null)failures++;
-            else if(chunk!=null)inspect(chunk);
-          } finally {
-            inFlight.remove(requestKey);pending--;completed++;
-            // Never unload chunks that were already loaded by players or other systems.
-            // Chunks loaded by the scanner are left to Paper's normal lifecycle.
-          }
-          if(index>=queue.size()&&pending==0)finish();
-        });
-      });
+  private void scanLoaded(CommandSender sender) {
+    hide();
+    ++scanGeneration;
+    var loaded = new ScanQueue();
+    for (World world : Bukkit.getWorlds()) {
+      for (Chunk chunk : world.getLoadedChunks()) loaded.addLoaded(world.getUID(), chunk.getX(), chunk.getZ());
     }
-    if(index>=queue.size()&&pending==0)finish();
-    else if(++bossBarTick%Math.max(1,plugin.getConfig().getInt("migration.scan.bossbar.update-interval-ticks",20))==0)updateBar();
+    started = System.currentTimeMillis();
+    beginScan(sender, loaded, true);
   }
-  private void finish(){
-    if(!scanning)return;
-    scanning=false;scanFinished=true;advanceWizard();if(ticker!=null){ticker.cancel();ticker=null;}
+
+  private void startFull(Player player) {
+    hide();
+    enumerating = true;
+    var cancelled = new AtomicBoolean();
+    enumerationCancelled = cancelled;
+    started = System.currentTimeMillis();
+    final long generation = ++scanGeneration;
+    UUID initiator = player.getUniqueId();
+    var folders = Bukkit.getWorlds().stream()
+        .map(world -> new ScanQueue.Folder(world.getUID(), world.getWorldPath().resolve("region"))).toList();
+    var log = plugin.getLogger();
+    log.info("Enumerating existing region chunks for " + player.getName());
+    say(player,"Enumerating existing region files. Progress will appear once enumeration finishes.");
+    var executor = Bukkit.getScheduler().getMainThreadExecutor(plugin);
+    CompletableFuture.supplyAsync(() -> ScanQueue.enumerate(folders, cancelled::get, log::warning))
+        .whenCompleteAsync((found,error) -> {
+          if (!plugin.isEnabled() || !enumerating || generation != scanGeneration) return;
+          enumerating = false;
+          if (error != null) {
+            log.warning("Migration region enumeration failed: " + error);
+            Player online = Bukkit.getPlayer(initiator);
+            if (online != null) say(online,"Region enumeration failed. See the console.");
+            return;
+          }
+          beginScan(player, found, false);
+        }, executor);
+  }
+
+  private void beginScan(CommandSender sender, ScanQueue found, boolean loadedOnly) {
+    this.loadedOnly = loadedOnly;
+    queue = found;
+    failures += found.failures();
+    completed = 0;
+    pending = 0;
+    bossBarTick = 0;
+    scanning = true;
+    lastConsoleProgress = System.currentTimeMillis();
+    viewer = sender instanceof Player p ? p.getUniqueId() : null;
+    consoleViewer = viewer == null ? sender : null;
+    String type = loadedOnly ? "loaded" : "saved";
+    plugin.getLogger().info("Migration scan started for " + queue.total() + " " + type + " chunks.");
+    Player online = viewer == null ? null : Bukkit.getPlayer(viewer);
+    if (online != null) {
+      show(online);
+      say(online,"Scanning " + queue.total() + " " + type + " chunks. Use /waybridge migrate to view progress.");
+    }
+    ticker = Bukkit.getScheduler().runTaskTimer(plugin, this::tick, 1L, 1L);
+  }
+
+  private void tick() {
+    if (!scanning) return;
+    reportConsoleProgress(false);
+    int budget = Math.clamp(plugin.getConfig().getInt("migration.scan.chunks-per-tick",2), 1, 16);
+    int limit = Math.clamp(plugin.getConfig().getInt("migration.scan.max-concurrent-chunk-loads",4), 1, 32);
+    final long generation = scanGeneration;
+    for (int i = 0; i < budget && !queue.isEmpty() && pending < limit; i++) {
+      var pos = queue.remove();
+      World world = Bukkit.getWorld(pos.world());
+      if (world == null || (loadedOnly && !world.isChunkLoaded(pos.x(), pos.z()))) {
+        failures++; completed++; continue;
+      }
+      pending++;
+      try {
+        if (loadedOnly) {
+          // Already loaded and still on the same server tick. No loading or generation.
+          inspectResult(generation, pos, world, world.getChunkAt(pos.x(), pos.z(), false), null);
+        } else {
+          world.getChunkAtAsync(pos.x(), pos.z(), false).whenComplete((chunk,error) -> {
+            if (!plugin.isEnabled()) return;
+            if (Bukkit.isPrimaryThread()) inspectResult(generation, pos, world, chunk, error);
+            else Bukkit.getScheduler().runTask(plugin, () -> inspectResult(generation, pos, world, chunk, error));
+          });
+        }
+      } catch (RuntimeException failure) {
+        inspectResult(generation, pos, world, null, failure);
+      }
+    }
+    if (queue.isEmpty() && pending == 0) finish();
+    else if (++bossBarTick % Math.max(1,plugin.getConfig().getInt("migration.scan.bossbar.update-interval-ticks",20)) == 0)
+      updateBar();
+  }
+
+  private void inspectResult(long generation, ScanQueue.Position pos, World world, Chunk chunk, Throwable error) {
+    if (generation != scanGeneration || !scanning) return;
+    try {
+      if (error != null || chunk == null || Bukkit.getWorld(pos.world()) != world
+          || !world.isChunkLoaded(pos.x(), pos.z())) failures++;
+      else inspect(chunk);
+    } catch (RuntimeException ex) {
+      failures++;
+      plugin.getLogger().warning("Could not inspect " + pos + " (" + ex.getMessage() + ")");
+    } finally {
+      pending--;
+      completed++;
+    }
+  }
+
+  private void finish() {
+    scanning = false;
+    scanFinished = true;
+    advanceWizard();
+    if (ticker != null) { ticker.cancel(); ticker = null; }
     updateBar();
     reportConsoleProgress(true);
-    plugin.getLogger().info("Migration full-world scan complete. "+summary());
-    Player p=Bukkit.getPlayer(viewer);if(p!=null){say(p,"Full scan complete. "+summary());wizard(p);}
-    Bukkit.getScheduler().runTaskLater(plugin,this::hide,100L);
+    String message = (loadedOnly ? "Loaded-chunk" : "Full-world") + " scan complete. " + summary();
+    CommandSender recipient = viewer == null ? consoleViewer : Bukkit.getPlayer(viewer);
+    if (recipient == null || viewer != null) plugin.getLogger().info(message);
+    if (recipient != null && recipient.hasPermission("waybridge.admin")) {
+      say(recipient,message);
+      wizard(recipient);
+    }
+    consoleViewer = null;
+    queue = new ScanQueue();
+    long generation = scanGeneration;
+    Bukkit.getScheduler().runTaskLater(plugin, () -> { if (generation == scanGeneration) hide(); }, 100L);
   }
+
   private void inspect(Chunk chunk){
     for (var state : chunk.getTileEntities(b -> WayBridge.signMaterial(b.getType()), false)) {
       if (!(state instanceof Sign sign) || !isLegacySign(sign)) continue;
@@ -503,7 +542,7 @@ final class Migration {
   private void status(CommandSender sender){
     say(sender,sourceMessage);say(sender,summary());
     if(enumerating)say(sender,"Enumerating region files...");
-    else if(scanning)say(sender,"Scan: "+completed+" / "+queue.size()+" chunks processed, "+pending+" loading ("+(queue.isEmpty()?100:(100*completed/queue.size()))+"%).");
+    else if(scanning)say(sender,"Scan: "+completed+" / "+queue.total()+" chunks processed, "+pending+" loading ("+(queue.total()==0?100:(100*completed/queue.total()))+"%).");
     else say(sender,"No scan currently running.");
   }
   /** Restores the owner's progress display after reconnect; does not grant scan control. */
@@ -526,7 +565,7 @@ final class Migration {
     int interval=Math.max(0,plugin.getConfig().getInt("migration.scan.console-progress-interval-seconds",60));
     if(!force && (interval==0 || now-lastConsoleProgress < interval*1000L))return;
     lastConsoleProgress=now;
-    int total=queue.size();
+    long total=queue.total();
     double percent=total==0?100.0:completed*100.0/total;
     long elapsed=Math.max(0,(now-started)/1000);
     plugin.getLogger().info(String.format(Locale.ROOT,
@@ -544,9 +583,9 @@ final class Migration {
   }
   private void updateBar(){
     if(bar==null)return;
-    float progress=queue.isEmpty()?1f:Math.min(1f,(float)completed/queue.size());
+    float progress=queue.total()==0?1f:Math.min(1f,(float)completed/queue.total());
     bar.progress(progress);
-    bar.name(Component.text("WayBridge ",NamedTextColor.AQUA).append(Component.text("— "+completed+" / "+queue.size()+" chunks ("+(int)(progress*100)+"%)",NamedTextColor.DARK_PURPLE)));
+    bar.name(Component.text("WayBridge ",NamedTextColor.AQUA).append(Component.text("— "+completed+" / "+queue.total()+" chunks ("+(int)(progress*100)+"%)",NamedTextColor.DARK_PURPLE)));
   }
   private void hide(){if(bar!=null){Player p=viewer==null?null:Bukkit.getPlayer(viewer);if(p!=null)p.hideBossBar(bar);bar=null;}}
   void stop(){recovery.stop();scanGeneration++;enumerationCancelled.set(true);scanning=false;enumerating=false;if(ticker!=null)ticker.cancel();hide();}
