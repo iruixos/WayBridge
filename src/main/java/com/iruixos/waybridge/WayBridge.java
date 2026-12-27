@@ -18,10 +18,6 @@ import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
-import org.bukkit.NamespacedKey;
-import org.bukkit.Particle;
-import org.bukkit.Registry;
-import org.bukkit.Sound;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.Sign;
@@ -58,15 +54,11 @@ import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
-import java.util.HashSet;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.concurrent.CompletableFuture;
 import java.util.Comparator;
-import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -174,9 +166,32 @@ public final class WayBridge extends JavaPlugin implements Listener {
   }
 
   private static final Pattern NAME=Pattern.compile("[A-Za-z0-9_ -]{1,16}");
-  private static final Set<Material> EDIT_ITEMS=EnumSet.of(Material.GLOW_INK_SAC,Material.INK_SAC,Material.HONEYCOMB,Material.BLACK_DYE,Material.BLUE_DYE,Material.BROWN_DYE,Material.CYAN_DYE,Material.GRAY_DYE,Material.GREEN_DYE,Material.LIGHT_BLUE_DYE,Material.LIGHT_GRAY_DYE,Material.LIME_DYE,Material.MAGENTA_DYE,Material.ORANGE_DYE,Material.PINK_DYE,Material.PURPLE_DYE,Material.RED_DYE,Material.WHITE_DYE,Material.YELLOW_DYE);
+  private org.bukkit.configuration.file.YamlConfiguration settings = new org.bukkit.configuration.file.YamlConfiguration();
+  private TravelEffects effects;
+
+  @Override public org.bukkit.configuration.file.FileConfiguration getConfig() { return settings; }
+
+  @Override public void reloadConfig() { loadSettings(); }
+
+  private boolean loadSettings() {
+    try (var defaults = getTextResource("config.yml")) {
+      var next = WayBridgeConfig.load(new java.io.File(getDataFolder(), "config.yml"), defaults);
+      var nextEffects = new TravelEffects(next, getLogger()::warning);
+      settings = next;
+      effects = nextEffects;
+      return true;
+    } catch (IOException | org.bukkit.configuration.InvalidConfigurationException | RuntimeException ex) {
+      getLogger().severe("Configuration rejected: " + ex.getMessage());
+      return false;
+    }
+  }
+
   @Override public void onEnable() {
     saveDefaultConfig();
+    if (!loadSettings()) {
+      getServer().getPluginManager().disablePlugin(this);
+      return;
+    }
     try {store=new Store(getDataFolder());}catch(Exception e){getLogger().severe("SQLite unavailable: "+e);getServer().getPluginManager().disablePlugin(this);return;}
     initializeDiagnosticLogging();
     getServer().getPluginManager().registerEvents(this,this);
@@ -245,7 +260,9 @@ public final class WayBridge extends JavaPlugin implements Listener {
       }
       if(args[0].equalsIgnoreCase("reload")) {
         if(!sender.hasPermission("waybridge.admin")){sender.sendMessage("§cYou do not have permission to reload WayBridge.");return true;}
-        reloadConfig();sender.sendMessage("§aWayBridge configuration reloaded.");return true;
+        if (loadSettings()) sender.sendMessage("§aWayBridge configuration reloaded.");
+        else sender.sendMessage("§cInvalid config.yml. Previous settings are still active. See the console.");
+        return true;
       }
       if(args[0].equalsIgnoreCase("list")) {
         var targets = store.targets();
@@ -363,7 +380,33 @@ public final class WayBridge extends JavaPlugin implements Listener {
     getLogger().info("Loaded " + targets + " warp target" + (targets == 1 ? "" : "s")
         + ", " + warps + " warp sign" + (warps == 1 ? "" : "s"));
   }
-  @Override public void onDisable(){if(repair!=null)repair.clear();if(refreshWorker!=null)refreshWorker.cancel();if(diagnosticWorker!=null)diagnosticWorker.cancel();pendingRefreshChunks.clear();dirtyNetworks.clear();pendingSignRefreshes.clear();if(reconciliation!=null)reconciliation.clear();activeTeleports.clear();teleportOrigins.clear();submissions.clear();for(UUID id:new ArrayList<>(pendingTeleports.keySet())) cancelCountdown(id,null);privacySelections.clear();relinkSelections.clear();pendingReservations.clear();if(migration!=null)migration.stop();if(store!=null)try{store.close();}catch(Exception e){getLogger().warning(e.toString());}closeDiagnosticLogging();}
+  @Override public void onDisable() {
+    if (repair != null) repair.clear();
+    if (refreshWorker != null) refreshWorker.cancel();
+    if (diagnosticWorker != null) diagnosticWorker.cancel();
+    pendingRefreshChunks.clear();
+    dirtyNetworks.clear();
+    pendingSignRefreshes.clear();
+    signUpdateWarnings.clear();
+    if (reconciliation != null) reconciliation.clear();
+    activeTeleports.clear();
+    teleportOrigins.clear();
+    submissions.clear();
+    for (UUID id : new ArrayList<>(pendingTeleports.keySet())) cancelCountdown(id, null);
+    privacySelections.clear();
+    relinkSelections.clear();
+    pendingReservations.clear();
+    cooldown.clear();
+    travelProvider = null;
+    coordinator = null;
+    if (migration != null) migration.stop();
+    if (store != null) {
+      try { store.close(); } catch (SQLException ex) { getLogger().warning(ex.toString()); }
+      store = null;
+    }
+    closeDiagnosticLogging();
+  }
+
   private void error(Exception ex){getLogger().severe("Database error: "+ex);}
   private boolean admin(Player p){return p.isOp()||p.hasPermission("waybridge.admin");}
   private boolean region(Player p,Location l){
@@ -592,39 +635,9 @@ public final class WayBridge extends JavaPlugin implements Listener {
     if(signUpdateWarnings.add(position))getLogger().warning(reason+" at "+position);
   }
   private void effect(Location loc, String kind) {
-    if(loc==null||loc.getWorld()==null||!getConfig().getBoolean("effects.enabled",true))return;
-    String key="effects."+kind+".";
-    World world=loc.getWorld();Location center=loc.clone().add(0.5,0.5,0.5);
-    String configuredSound = getConfig().getString(key+"sound", "BLOCK_NOTE_BLOCK_PLING");
-    if (configuredSound != null && !configuredSound.equalsIgnoreCase("NONE")) {
-      // Accept both Bukkit enum-style names (ENTITY_ENDERMAN_TELEPORT)
-      // and canonical registry keys (minecraft:entity.enderman.teleport).
-      String soundId = configuredSound.trim().toLowerCase(Locale.ROOT);
-      if (soundId.startsWith("minecraft:")) soundId = soundId.substring("minecraft:".length());
-      String normalized = soundId.replace('.', '_');
-      Sound sound = null;
-      for (Sound candidate : Registry.SOUNDS) {
-        NamespacedKey candidateKey = Registry.SOUNDS.getKey(candidate);
-        if (candidateKey != null && candidateKey.getNamespace().equals(NamespacedKey.MINECRAFT)
-            && (candidateKey.getKey().equals(soundId)
-                || candidateKey.getKey().replace('.', '_').equals(normalized))) {
-          sound = candidate;
-          break;
-        }
-      }
-      if (sound == null) {
-        getLogger().warning("Unknown WayBridge sound: " + configuredSound);
-      } else {
-        world.playSound(center, sound,
-            (float)getConfig().getDouble(key+"volume",0.8),
-            (float)getConfig().getDouble(key+"pitch",1.0));
-      }
-    }
-    String particleName=getConfig().getString(key+"particle","HAPPY_VILLAGER");
-    if(!particleName.equalsIgnoreCase("NONE"))try {
-      world.spawnParticle(Particle.valueOf(particleName),center,getConfig().getInt(key+"count",12),0.3,0.35,0.3,0.02);
-    }catch(IllegalArgumentException ex){getLogger().warning("Unknown WayBridge particle: "+particleName);}
+    effects.play(loc, kind);
   }
+
   private void rejectWarp(Block b, Player p, String message) {
     p.sendMessage("§c"+message);
     effect(b.getLocation(),"failure");
@@ -1147,7 +1160,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
     PendingTeleport pending=new PendingTeleport(player.getLocation().clone(),route,seconds);
     pendingTeleports.put(id,pending);
     showCountdown(player,seconds);
-    playCountdownClick(player);
+    effects.click(player);
     if (seconds == 1) prepareCountdownDestination(player, pending);
     pending.task=Bukkit.getScheduler().runTaskTimer(this,()->{
       if(pendingTeleports.get(id)!=pending)return;
@@ -1162,7 +1175,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
         performTeleport(player,pending.route);
       } else {
         showCountdown(player,pending.remaining);
-        playCountdownClick(player);
+        effects.click(player);
         if (pending.remaining == 1) prepareCountdownDestination(player, pending);
       }
     },20L,20L);
@@ -1172,15 +1185,6 @@ public final class WayBridge extends JavaPlugin implements Listener {
         || Math.abs(original.getX()-current.getX())>0.05
         || Math.abs(original.getY()-current.getY())>0.05
         || Math.abs(original.getZ()-current.getZ())>0.05;
-  }
-  private void playCountdownClick(Player player) {
-    if (!getConfig().getBoolean("teleport.countdown.click-sound.enabled", true)) return;
-    String sound = getConfig().getString("teleport.countdown.click-sound.sound", "minecraft:block.stone_button.click_on");
-    if (sound == null || sound.isBlank() || sound.equalsIgnoreCase("NONE")) return;
-    float volume = (float) Math.max(0.0, Math.min(10.0, getConfig().getDouble("teleport.countdown.click-sound.volume", 0.7)));
-    float pitch = (float) Math.max(0.5, Math.min(2.0, getConfig().getDouble("teleport.countdown.click-sound.pitch", 1.2)));
-    // Sound keys are passed directly to Bukkit; no deprecated Sound.valueOf lookup.
-    player.playSound(player.getLocation(), sound, volume, pitch);
   }
   private void showCountdown(Player player,int seconds) {
     if(getConfig().getBoolean("teleport.countdown.show-title",true)) {
