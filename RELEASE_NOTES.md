@@ -1,3 +1,9 @@
+# WayBridge release history
+
+[Current release · WayBridge 1.1.0](RELEASE-NOTES-1.1.0.md) · [Installation and updating](README.md#installation-and-updating)
+
+The following notes describe earlier builds and their original requirements.
+
 # WayBridge 1.0.12-dev.3
 
 For Paper 26.4.1 build 88 beta and Java 25. Replace 1.0.12-dev.2 with the new JAR while the server is stopped. Retain the WayBridge folder, registered signs, invitations and settings. Superintendent 0.1.0-dev.2 remains optional.

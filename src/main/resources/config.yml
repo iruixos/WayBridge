@@ -1,8 +1,9 @@
-# Warp names are globally unique and case-insensitive.
+# Warp names are globally unique and case-insensitive. Use 1 to 16 characters.
+# Private targets still appear in /waybridge list. Privacy controls access.
 max-name-length: 16
 teleport-cooldown-seconds: 3
 teleport:
-  # Search around and below elevated targets for a safe 2-block-tall standing spot.
+  # Look for a 2x2 floor with two blocks of clear standing room near the target.
   # Limits: horizontal 1–8 blocks, vertical 1–16 blocks.
   safe-arrival:
     horizontal-radius: 5
@@ -23,7 +24,7 @@ teleport:
 respect-worldguard: true
 # Operator and waybridge.admin may remove other players' signs, but cannot edit them.
 
-# Sounds and particles are server-side and only play in loaded chunks.
+# Sounds and particles only play in loaded chunks. Use NONE to disable one.
 effects:
   enabled: true
   failure: {sound: BLOCK_NOTE_BLOCK_BASS, volume: 0.9, pitch: 0.6, particle: SMOKE, count: 10}
@@ -36,7 +37,8 @@ effects:
   teleport-departure: {sound: ENTITY_ENDERMAN_TELEPORT, volume: 0.9, pitch: 1.0, particle: PORTAL, count: 45}
   teleport-arrival: {sound: ENTITY_ENDERMAN_TELEPORT, volume: 0.9, pitch: 1.1, particle: PORTAL, count: 45}
 
-# Migration from SignWarpX (administrators only).
+# Migration from SignWarpX (administrators only). Back up all worlds and plugin data first.
+# The legacy database is read-only. Scans never request chunk generation.
 migration:
   signwarpx-database: plugins/SignWarpX/database/data.db
   scan:
@@ -51,11 +53,12 @@ migration:
       color: BLUE
       update-interval-ticks: 20
 
-# Defer database sign reconciliation to avoid join/chunk-load spikes.
+# Limit background work per tick. Empty chunks skip sign checks.
+# Loaded chunk pages use the in-memory registration index.
 performance:
   chunk-lookups-per-tick: 1
   sign-refreshes-per-tick: 4
   max-pending-signs: 4096
-  # Every 60 seconds, write aggregated DB/refresh timings to logs/WayBridge/diagnostics-0.log.
+  # Every 60 seconds, write aggregate refresh timings to logs/WayBridge/diagnostics-0.log.
   # Rotates three files (2 MiB each); enable/disable requires a restart.
   diagnostics: false
