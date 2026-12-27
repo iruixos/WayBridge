@@ -68,6 +68,7 @@ final class Migration {
   private BukkitTask ticker;
   private String sourceMessage="Not inspected";
   private long failures;
+  private long unavailable;
   private boolean bestEffort;
   private static final PlainTextComponentSerializer PLAIN=PlainTextComponentSerializer.plainText();
 
@@ -116,17 +117,10 @@ final class Migration {
     if(record==null)return false;
     Block b=sign.getBlock();
     return b.getWorld().getName().equals(record.world())
-        && Math.abs(b.getX()-record.x())<=4 && Math.abs(b.getY()-record.y())<=4
-        && Math.abs(b.getZ()-record.z())<=4;
+        && Math.abs((long)b.getX()-record.x())<=4 && Math.abs((long)b.getY()-record.y())<=4
+        && Math.abs((long)b.getZ()-record.z())<=4;
   }
   private void say(CommandSender sender,String message){sender.sendMessage(Component.text("[WayBridge]: ",NamedTextColor.AQUA).append(Component.text(message,NamedTextColor.WHITE)));}
-  private void menuLine(CommandSender sender,String command,String description){
-    sender.sendMessage(Component.text("  • ",NamedTextColor.DARK_PURPLE)
-        .append(Component.text(command,NamedTextColor.AQUA)
-            .clickEvent(ClickEvent.suggestCommand(command))
-            .hoverEvent(HoverEvent.showText(Component.text("Click to fill in this command",NamedTextColor.GRAY))))
-        .append(Component.text("  — "+description,NamedTextColor.GRAY)));
-  }
   // Provider registry: only implemented providers appear in the wizard.
   private enum SourceProvider {
     SIGNWARPX("SignWarpX", "signwarpx", "Import legacy [WPT] and [WP] signs");
@@ -321,6 +315,7 @@ final class Migration {
     scannedFile = sourceFile();
     source = null;
     failures = 0;
+    unavailable = 0;
     bestEffort = Files.notExists(scannedFile.toPath());
     if (bestEffort) {
       sourceMessage = "SignWarpX database absent. Only identifiable signs can be imported.";
@@ -440,7 +435,7 @@ final class Migration {
       var pos = queue.remove();
       World world = Bukkit.getWorld(pos.world());
       if (world == null || (loadedOnly && !world.isChunkLoaded(pos.x(), pos.z()))) {
-        failures++; completed++; continue;
+        unavailable++; completed++; continue;
       }
       pending++;
       try {
@@ -466,8 +461,9 @@ final class Migration {
   private void inspectResult(long generation, ScanQueue.Position pos, World world, Chunk chunk, Throwable error) {
     if (generation != scanGeneration || !scanning) return;
     try {
-      if (error != null || chunk == null || Bukkit.getWorld(pos.world()) != world
-          || !world.isChunkLoaded(pos.x(), pos.z())) failures++;
+      if (error != null) failures++;
+      else if (chunk == null || Bukkit.getWorld(pos.world()) != world
+          || !world.isChunkLoaded(pos.x(), pos.z())) unavailable++;
       else inspect(chunk);
     } catch (RuntimeException ex) {
       failures++;
@@ -537,7 +533,8 @@ final class Migration {
   }
   private String summary(){
     long targets=candidates.values().stream().filter(c->c.kind().equals("TARGET")).count();
-    return (bestEffort?"Best-effort scan":(source == null ? 0 : source.destinations().size())+" source destinations")+"; "+targets+" targets and "+(candidates.size()-targets)+" connecting signs discovered; "+failures+" warnings.";
+    return (bestEffort?"Best-effort scan":(source == null ? 0 : source.destinations().size())+" source destinations")+"; "+targets+" targets and "+(candidates.size()-targets)+" connecting signs discovered. "
+        + unavailable + " chunks unavailable for an existing-only read. " + failures + " warnings.";
   }
   private void status(CommandSender sender){
     say(sender,sourceMessage);say(sender,summary());
