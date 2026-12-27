@@ -67,9 +67,11 @@ final class ArrivalSearch {
       int x=sx+offset.dx(), y=sy+offset.dy(), z=sz+offset.dz();
       if (y < min || y > max || !border.contains(x,z)) continue;
       if (!world.isChunkLoaded(x >> 4, z >> 4)) continue;
+      // Most cells in the vertical search are air. Avoid materialising Block
+      // objects for them, after verifying the candidate chunk is loaded.
+      if (!world.getType(x, y - 1, z).isSolid()) continue;
       Block feet = world.getBlockAt(x, y, z);
       Block ground = feet.getRelative(BlockFace.DOWN);
-      if (!ground.getType().isSolid()) continue;
       Block head = feet.getRelative(BlockFace.UP);
       if (!safeStandingSpot(feet, head, ground)) continue;
       // A ledge or a hanging sign support is not a safe place to arrive.
