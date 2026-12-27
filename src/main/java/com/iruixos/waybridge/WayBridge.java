@@ -25,7 +25,6 @@ import org.bukkit.Sound;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.Sign;
-import org.bukkit.block.data.type.WallSign;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -645,174 +644,11 @@ public final class WayBridge extends JavaPlugin implements Listener {
     return world != null && world.getEnvironment() == World.Environment.NETHER && feetY >= 128;
   }
 
-  // Locate the nearest safe standing spot, allowing arrival below elevated/hanging signs.
-  // Candidate chunks are loaded asynchronously before this method is called; this method
-  // never synchronously loads a chunk while checking blocks or hazards.
-  private record Offset(int dx,int dy,int dz) {
-    int distance(){return 5*(dx*dx+dz*dz)+dy*dy;}
-  }
-  private int cachedHorizontal=-1,cachedVertical=-1;
-  private List<Offset> offsets=List.of();
-  private List<Offset> arrivalOffsets(int h,int v){
-    if(h!=cachedHorizontal || v!=cachedVertical){
-      List<Offset> values=new ArrayList<>();
-      for(int x=-h;x<=h;x++)for(int z=-h;z<=h;z++)if(x*x+z*z<=h*h){
-        for(int y=-v;y<=v;y++)values.add(new Offset(x,y,z));
-      }
-      values.sort(Comparator.comparingInt(Offset::distance));
-      offsets=List.copyOf(values);cachedHorizontal=h;cachedVertical=v;
-    }
-    return offsets;
-  }
+  private final ArrivalSearch search = new ArrivalSearch();
 
-  private Location safeArrival(Location signLoc) {
-    World world = signLoc.getWorld();
-    if (netherRoof(world, signLoc.getBlockY())) return null;
-    int horizontal = Math.max(1, Math.min(8, getConfig().getInt("teleport.safe-arrival.horizontal-radius", 5)));
-    int vertical = Math.max(1, Math.min(16, getConfig().getInt("teleport.safe-arrival.vertical-radius", 8)));
-    int sx = signLoc.getBlockX(), sy = signLoc.getBlockY(), sz = signLoc.getBlockZ();
-    for (Offset offset : arrivalOffsets(horizontal,vertical)) {
-      int x=sx+offset.dx(), y=sy+offset.dy(), z=sz+offset.dz();
-      if(y<=world.getMinHeight() || y+1>=world.getMaxHeight() || netherRoof(world,y))continue;
-      if (!world.isChunkLoaded(x >> 4, z >> 4)) continue;
-      Block feet = world.getBlockAt(x, y, z);
-      Block head = feet.getRelative(org.bukkit.block.BlockFace.UP);
-      Block ground = feet.getRelative(org.bukkit.block.BlockFace.DOWN);
-      if (!safeStandingSpot(feet, head, ground)) continue;
-      // A ledge or a hanging sign support is not a safe place to arrive.
-      if (!stableLandingArea(feet, ground)) continue;
-      Location arrival = new Location(world, x + 0.5, y, z + 0.5);
-      orientTowardSign(arrival, signLoc);
-      return arrival;
-    }
-    return null;
-  }
-
-  // Validate the player-sized standing column rather than relying on passability alone.
-  // A full collision-free 2-block column and a single full-height support surface are
-  // conservative: slabs, stairs, open trapdoors and thin ledges are not considered safe.
-  private boolean safeStandingSpot(Block feet, Block head, Block ground) {
-    if (!safeBasicStandingSpot(feet, head, ground)) return false;
-    // Reject adjacent contact hazards, including waterlogged neighbours.
-    for (org.bukkit.block.BlockFace face : List.of(org.bukkit.block.BlockFace.NORTH,
-        org.bukkit.block.BlockFace.SOUTH, org.bukkit.block.BlockFace.EAST,
-        org.bukkit.block.BlockFace.WEST)) {
-      for (Block neighbor : List.of(feet.getRelative(face), head.getRelative(face))) {
-        if (!neighbor.getWorld().isChunkLoaded(neighbor.getX() >> 4, neighbor.getZ() >> 4)) return false;
-        if (dangerousArrivalBlock(neighbor.getType()) || isWaterlogged(neighbor)) return false;
-      }
-    }
-    return true;
-  }
-
-  private boolean withinArrivalBorder(Block feet) {
-    // Keep both the player's body and the four corners of its occupied square inside
-    // the world border. WorldBorder#isInside works with absolute world coordinates.
-    World world = feet.getWorld();
-    int x = feet.getX(), y = feet.getY(), z = feet.getZ();
-    for (double dx : new double[]{0.20, 0.80})
-      for (double dz : new double[]{0.20, 0.80})
-        if (!world.getWorldBorder().isInside(new Location(world, x + dx, y, z + dz))) return false;
-    return true;
-  }
-
-  private boolean isWaterlogged(Block block) {
-    return block.getBlockData() instanceof org.bukkit.block.data.Waterlogged waterlogged
-        && waterlogged.isWaterlogged();
-  }
-
-  // Reject landing on the thin support directly over a hanging sign, and ensure
-  // the player has a genuinely usable 2x2 standing footprint rather than a
-  // precarious single-block outcrop on a cliff face. The neighboring positions
-  // must be in already-loaded chunks; arrival checks never force chunk loads.
-  private boolean stableLandingArea(Block feet, Block ground) {
-    if (hangingSignBelow(ground)) return false;
-    org.bukkit.block.BlockFace[] cardinals = {
-        org.bukkit.block.BlockFace.NORTH, org.bukkit.block.BlockFace.EAST,
-        org.bukkit.block.BlockFace.SOUTH, org.bukkit.block.BlockFace.WEST};
-    boolean[] safeSide = new boolean[4];
-    for (int i = 0; i < cardinals.length; i++) {
-      Block neighborFeet = feet.getRelative(cardinals[i]);
-      if (!neighborFeet.getWorld().isChunkLoaded(neighborFeet.getX() >> 4, neighborFeet.getZ() >> 4))
-        continue;
-      Block neighborGround = neighborFeet.getRelative(org.bukkit.block.BlockFace.DOWN);
-      Block neighborHead = neighborFeet.getRelative(org.bukkit.block.BlockFace.UP);
-      if (!neighborHead.getWorld().isChunkLoaded(neighborHead.getX() >> 4, neighborHead.getZ() >> 4))
-        continue;
-      safeSide[i] = safeBasicStandingSpot(neighborFeet, neighborHead, neighborGround)
-          && !hangingSignBelow(neighborGround);
-    }
-    // Two adjacent safe neighbors guarantee at least an L-shaped footprint;
-    // a narrow one-block-wide ledge cannot qualify. Also require the diagonal
-    // corner to complete an actual 2x2 floor, not just two disconnected arms.
-    for (int i = 0; i < 4; i++) {
-      int next = (i + 1) % 4;
-      if (!safeSide[i] || !safeSide[next]) continue;
-      Block diagonal = feet.getRelative(cardinals[i]).getRelative(cardinals[next]);
-      if (!diagonal.getWorld().isChunkLoaded(diagonal.getX() >> 4, diagonal.getZ() >> 4)) continue;
-      if (safeBasicStandingSpot(diagonal,
-          diagonal.getRelative(org.bukkit.block.BlockFace.UP),
-          diagonal.getRelative(org.bukkit.block.BlockFace.DOWN))
-          && !hangingSignBelow(diagonal.getRelative(org.bukkit.block.BlockFace.DOWN))) return true;
-    }
-    return false;
-  }
-
-  private boolean safeBasicStandingSpot(Block feet, Block head, Block ground) {
-    if (!withinArrivalBorder(feet)) return false;
-    if (!ground.getType().isSolid() || ground.isLiquid() || isWaterlogged(ground)) return false;
-    if (dangerousArrivalBlock(ground.getType()) || dangerousArrivalBlock(feet.getType())
-        || dangerousArrivalBlock(head.getType())) return false;
-    if (feet.isLiquid() || head.isLiquid() || isWaterlogged(feet) || isWaterlogged(head)) return false;
-    // Passable doesn't imply an empty collision shape (e.g. decorative/interactive blocks).
-    // Reject any shape in the occupied feet or head blocks; this also keeps the
-    // destination safe for the full 1.8-block-tall player, not just their feet.
-    if (!feet.getCollisionShape().getBoundingBoxes().isEmpty()
-        || !head.getCollisionShape().getBoundingBoxes().isEmpty()) return false;
-    if (!feet.isPassable() || !head.isPassable()) return false;
-    // Require a continuous, full-height supporting surface. A collision shape made
-    // from multiple partial boxes (stairs etc.) is not reliable standing ground.
-    var shapes = ground.getCollisionShape().getBoundingBoxes();
-    if (shapes.size() != 1) return false;
-    var bounds = ground.getBoundingBox();
-    double epsilon = 1.0e-4;
-    return bounds.getMaxY() >= feet.getY() - epsilon
-        && bounds.getMinX() <= ground.getX() + 0.20 + epsilon
-        && bounds.getMaxX() >= ground.getX() + 0.80 - epsilon
-        && bounds.getMinZ() <= ground.getZ() + 0.20 + epsilon
-        && bounds.getMaxZ() >= ground.getZ() + 0.80 - epsilon;
-  }
-
-  private boolean arrivalStillSafe(Location arrival) {
-    if (arrival == null || arrival.getWorld() == null) return false;
-    World world = arrival.getWorld();
-    if (netherRoof(world, arrival.getBlockY())) return false;
-    int x = arrival.getBlockX(), z = arrival.getBlockZ();
-    if (!world.isChunkLoaded(x >> 4, z >> 4)) return false;
-    Block feet = world.getBlockAt(x, arrival.getBlockY(), z);
-    Block head = feet.getRelative(org.bukkit.block.BlockFace.UP);
-    Block ground = feet.getRelative(org.bukkit.block.BlockFace.DOWN);
-    return safeStandingSpot(feet, head, ground) && stableLandingArea(feet, ground);
-  }
-
-  private boolean hangingSignBelow(Block ground) {
-    Block below = ground.getRelative(org.bukkit.block.BlockFace.DOWN);
-    return below.getBlockData() instanceof org.bukkit.block.data.type.HangingSign;
-  }
-
-  private static boolean dangerousArrivalBlock(Material type) {
-    String name = type.name();
-    return name.equals("LAVA") || name.equals("FIRE") || name.equals("SOUL_FIRE")
-        || name.equals("MAGMA_BLOCK") || name.equals("CACTUS")
-        || name.equals("CAMPFIRE") || name.equals("SOUL_CAMPFIRE")
-        || name.equals("POWDER_SNOW") || name.equals("SWEET_BERRY_BUSH")
-        || name.equals("WITHER_ROSE") || name.equals("NETHER_PORTAL")
-        || name.equals("END_PORTAL") || name.equals("END_GATEWAY")
-        || name.equals("POINTED_DRIPSTONE") || name.equals("COBWEB")
-        || name.equals("VOID_AIR") || name.equals("BUBBLE_COLUMN")
-        || name.equals("WATER") || name.equals("LAVA")
-        || name.endsWith("_FENCE") || name.endsWith("_WALL")
-        || name.endsWith("_FENCE_GATE");
+  private Location safeArrival(Location sign) {
+    return search.find(sign, getConfig().getInt("teleport.safe-arrival.horizontal-radius", 5),
+        getConfig().getInt("teleport.safe-arrival.vertical-radius", 8));
   }
 
   private List<ArrivalChunkLoads.Position> missingArrivalChunks(Location target, TravelChunks.Trip trip) {
@@ -858,18 +694,6 @@ public final class WayBridge extends JavaPlugin implements Listener {
     }
   }
 
-  // Location#setDirection expects a direction from the camera (eyes), not the feet.
-  // Aim at the visible face of a wall sign rather than the centre of its supporting block.
-  private void orientTowardSign(Location arrival, Location signLocation) {
-    org.bukkit.util.Vector focus = signLocation.toVector().add(new org.bukkit.util.Vector(0.5, 0.5, 0.5));
-    if (signLocation.getBlock().getBlockData() instanceof WallSign wall) {
-      org.bukkit.block.BlockFace face = wall.getFacing();
-      focus.add(new org.bukkit.util.Vector(face.getModX() * 0.45, 0, face.getModZ() * 0.45));
-    }
-    org.bukkit.util.Vector eyes = arrival.toVector().add(new org.bukkit.util.Vector(0, 1.62, 0));
-    org.bukkit.util.Vector direction = focus.subtract(eyes);
-    if (direction.lengthSquared() > 0.0001) arrival.setDirection(direction);
-  }
   private void registrationMessage(Player player, Store.Entry entry, boolean created) {
     String kind = entry.kind().equals("TARGET") ? "WarpTarget" : "Warp";
     player.sendMessage(Component.text("[WayBridge]: ", NamedTextColor.AQUA)
@@ -1445,7 +1269,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
       if(arrival==null && recheck && !missingArrivalChunks(destination, null).isEmpty()){
         loadForDeparture(player,trip,destination,token,false);return;
       }
-      if(arrival==null || !arrivalStillSafe(arrival)){
+      if(arrival==null || !search.stillSafe(arrival)){
         failTeleport(player,token,"§cNo safe arrival location was found near this WarpTarget.");
         effect(player.getLocation(),"failure");return;
       }
