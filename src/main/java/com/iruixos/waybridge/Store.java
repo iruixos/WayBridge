@@ -299,7 +299,7 @@ final class Store implements AutoCloseable {
   private List<Entry> query(String sql, Object... args) throws SQLException {
     try(PreparedStatement p=db.prepareStatement(sql)) {for(int i=0;i<args.length;i++)p.setObject(i+1,args[i]);try(ResultSet r=p.executeQuery()){List<Entry> out=new ArrayList<>();while(r.next())out.add(read(r));return out;}}
   }
-  record PageRow(long cursor, Entry entry) {}
+  record PageRow(long cursor, Entry entry, String targetId) {}
   List<PageRow> chunkPage(UUID world,int cx,int cz,long cursor,int limit) throws SQLException {
     return page("SELECT rowid,* FROM signs WHERE world=? AND x>=? AND x<? AND z>=? AND z<? AND rowid>? ORDER BY rowid LIMIT ?",
         world.toString(),cx*16,cx*16+16,cz*16,cz*16+16,cursor,limit);
@@ -311,13 +311,12 @@ final class Store implements AutoCloseable {
     try(var p=db.prepareStatement(sql)){
       for(int i=0;i<args.length;i++)p.setObject(i+1,args[i]);
       List<PageRow> rows=new ArrayList<>();
-      try(var result=p.executeQuery()){while(result.next())rows.add(new PageRow(result.getLong(1),read(result)));}
+      try(var result=p.executeQuery()){while(result.next())rows.add(new PageRow(result.getLong(1),read(result),result.getString("target_id")));}
       return rows;
     }
   }
   Entry at(Location l) throws SQLException {return query("SELECT * FROM signs WHERE world=? AND x=? AND y=? AND z=?",l.getWorld().getUID().toString(),l.getBlockX(),l.getBlockY(),l.getBlockZ()).stream().findFirst().orElse(null);}
   Entry target(String name) throws SQLException {return query("SELECT * FROM signs WHERE kind='TARGET' AND name=?",name).stream().findFirst().orElse(null);}
-  List<Entry> inChunk(UUID world,int cx,int cz) throws SQLException {return query("SELECT * FROM signs WHERE world=? AND x>=? AND x<? AND z>=? AND z<?",world.toString(),cx*16,cx*16+16,cz*16,cz*16+16);}
   List<Entry> all() throws SQLException {return query("SELECT * FROM signs");}
   List<Entry> links(String name, UUID owner) throws SQLException {return query("SELECT * FROM signs WHERE kind='WARP' AND name=? AND target_owner=?",name,owner.toString());}
   UUID claim(String name) throws SQLException {try(PreparedStatement p=db.prepareStatement("SELECT owner FROM claims WHERE name=?")){p.setString(1,name);try(ResultSet r=p.executeQuery()){return r.next()?UUID.fromString(r.getString(1)):null;}}}

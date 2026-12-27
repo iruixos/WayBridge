@@ -74,7 +74,8 @@ public final class WayBridge extends JavaPlugin implements Listener {
   private record ChunkKey(UUID world, int x, int z) {}
   private final java.util.LinkedHashMap<ChunkKey,Long> pendingRefreshChunks = new java.util.LinkedHashMap<>();
   private record NetworkKey(String name,UUID owner) {}
-  private final java.util.LinkedHashMap<NetworkKey,Long> dirtyNetworks = new java.util.LinkedHashMap<>();
+  private record NetworkRefresh(long cursor, String disconnectedTarget) {}
+  private final java.util.LinkedHashMap<NetworkKey,NetworkRefresh> dirtyNetworks = new java.util.LinkedHashMap<>();
   private final java.util.LinkedHashMap<String,Store.Entry> pendingSignRefreshes = new java.util.LinkedHashMap<>();
   private final TravelChunks travelChunks = new TravelChunks(this);
   private final ArrivalChunkLoads arrivalChunks = new ArrivalChunkLoads();
@@ -526,9 +527,15 @@ public final class WayBridge extends JavaPlugin implements Listener {
       NetworkKey key=next.getKey();
       int pageSize=Math.min(signBudget,limit-pendingSignRefreshes.size());
       try{
-        var page=store.linkPage(key.name(),key.owner(),next.getValue(),pageSize);
-        for(var row:page)enqueueSign(row.entry());
-        if(page.size()==pageSize)dirtyNetworks.put(key,page.getLast().cursor());
+        NetworkRefresh job = next.getValue();
+        var page = store.linkPage(key.name(), key.owner(), job.cursor(), pageSize);
+        for (var row : page) {
+          enqueueSign(row.entry());
+          if (job.disconnectedTarget() != null && job.disconnectedTarget().equals(row.targetId()))
+            effect(row.entry().location(), "unlinked");
+        }
+        if (page.size() == pageSize)
+          dirtyNetworks.put(key, new NetworkRefresh(page.getLast().cursor(), job.disconnectedTarget()));
       }catch(SQLException ex){error(ex);}
     }
     for(int i=0;i<signBudget&&!pendingSignRefreshes.isEmpty();i++) {
@@ -740,7 +747,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
   void refresh(String name, UUID owner) {
     Store.Entry target = store.cachedTarget(name);
     if (target != null && target.owner().equals(owner)) enqueueSign(target);
-    dirtyNetworks.put(new NetworkKey(name.toLowerCase(Locale.ROOT), owner), 0L);
+    dirtyNetworks.put(new NetworkKey(name.toLowerCase(Locale.ROOT), owner), new NetworkRefresh(0, null));
   }
   private static final net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer PLAIN =
       net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText();
@@ -979,18 +986,23 @@ public final class WayBridge extends JavaPlugin implements Listener {
     try{
       String generation=store.registrationId(e);
       Bukkit.getScheduler().runTask(this,()->{
-        if (event.isCancelled() || !loaded(event.getBlock()) || event.getBlock().getState() instanceof Sign) return;
+        if (event.isCancelled() || Bukkit.getWorld(e.world()) != event.getBlock().getWorld()
+            || !loaded(event.getBlock()) || event.getBlock().getState() instanceof Sign) return;
         try{
           if(generation==null || !generation.equals(store.registrationId(e)))return;
+          if (heldForMigration(e)) return;
+          String disconnected = store.targetId(e);
           store.remove(e);
           removed(e);
           registrationMessage(event.getPlayer(),e,false);
           effect(event.getBlock().getLocation(),"unlinked");
           if(e.kind().equals("TARGET")){
-            for(Store.Entry link:store.links(e.name(),e.owner()))effect(link.location(),"unlinked");
+            // Keep both the visual update and the unlink feedback within the normal page budget.
+            dirtyNetworks.put(new NetworkKey(e.name().toLowerCase(Locale.ROOT), e.owner()), new NetworkRefresh(0, disconnected));
           }else{
             Store.Entry target=store.target(e.name());
-            if(target!=null&&target.owner().equals(e.targetOwner()))effect(target.location(),"unlinked");
+            if (target != null && target.owner().equals(e.targetOwner()) && disconnected != null
+                && disconnected.equals(store.targetId(target))) effect(target.location(), "unlinked");
           }
         }catch(SQLException ex){error(ex);}
       });

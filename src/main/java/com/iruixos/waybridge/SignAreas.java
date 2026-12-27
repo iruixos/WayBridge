@@ -24,8 +24,7 @@ final class SignAreas {
     var columns = worlds.get(sign.world());
     var rows = columns.get(cx);
     var signs = rows.get(cz);
-    // The database deletes by coordinate and kind, independent of the caller's metadata.
-    signs.removeIf(e -> e.x() == sign.x() && e.y() == sign.y() && e.z() == sign.z());
+    signs.remove(sign);
     if (signs.isEmpty()) rows.remove(cz);
     if (rows.isEmpty()) columns.remove(cx);
     if (columns.isEmpty()) worlds.remove(sign.world());
