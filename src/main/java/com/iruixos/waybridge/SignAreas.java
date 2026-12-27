@@ -31,6 +31,12 @@ final class SignAreas {
     if (columns.isEmpty()) worlds.remove(sign.world());
   }
 
+  boolean hasSigns(UUID world, int cx, int cz) {
+    var columns = worlds.get(world);
+    var rows = columns == null ? null : columns.get(cx);
+    return rows != null && rows.containsKey(cz);
+  }
+
   boolean overlaps(UUID world, BoundingBox box) {
     var columns = worlds.get(world);
     if (columns == null) return false;
