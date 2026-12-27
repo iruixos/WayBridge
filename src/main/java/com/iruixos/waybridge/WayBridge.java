@@ -1008,9 +1008,18 @@ public final class WayBridge extends JavaPlugin implements Listener {
       });
     }catch(SQLException ex){error(ex);}
   }
-  // Prevent submitted edits with SignChangeEvent. Existing sign
-  // interactions are cancelled below, preventing vanilla editor access.
-  @EventHandler(priority=EventPriority.LOWEST) public void change(SignChangeEvent event){if(at(event.getBlock())!=null)event.setCancelled(true);}
+  // Other plugins can open either sign face without a normal click. Block the
+  // editor and independently reject submissions made through an existing editor.
+  @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+  public void openEditor(io.papermc.paper.event.player.PlayerOpenSignEvent event) {
+    Sign sign = event.getSign();
+    if (sign.isPlaced() && at(sign.getBlock()) != null) event.setCancelled(true);
+  }
+
+  @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+  public void change(SignChangeEvent event) {
+    if (at(event.getBlock()) != null) event.setCancelled(true);
+  }
   // A matching name is only a hint: never grant access or reconnect on name alone.
   private void missingWarpMessage(Player player, Store.Entry warp) throws SQLException {
     Store.Entry replacement=store.target(warp.name());
@@ -1237,8 +1246,8 @@ public final class WayBridge extends JavaPlugin implements Listener {
     if(pending==null)return;
     if(pending.task!=null)pending.task.cancel();
     if(player!=null&&player.isOnline()) {
-      player.clearTitle();
-      player.sendActionBar(Component.empty());
+      if (getConfig().getBoolean("teleport.countdown.show-title",true)) player.clearTitle();
+      if (getConfig().getBoolean("teleport.countdown.show-actionbar",true)) player.sendActionBar(Component.empty());
       if(message!=null)player.sendMessage(message);
     }
   }
@@ -1401,7 +1410,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
     if(migration!=null)migration.onPlayerJoin(event.getPlayer());
   }
   @EventHandler public void countdownQuit(PlayerQuitEvent event) {invalidateTeleport(event.getPlayer().getUniqueId());cancelCountdown(event.getPlayer().getUniqueId(),null);privacySelections.remove(event.getPlayer().getUniqueId());relinkSelections.remove(event.getPlayer().getUniqueId());}
-  @EventHandler public void countdownDeath(PlayerDeathEvent event) {invalidateTeleport(event.getEntity().getUniqueId());cancelCountdown(event.getEntity().getUniqueId(),null);}
+  @EventHandler(priority=EventPriority.MONITOR, ignoreCancelled=true) public void countdownDeath(PlayerDeathEvent event) {invalidateTeleport(event.getEntity().getUniqueId());cancelCountdown(event.getEntity().getUniqueId(),null);}
   @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void countdownOtherTeleport(PlayerTeleportEvent event) {
     // Do not let a countdown complete after another plugin teleports the player.
     if(pendingTeleports.containsKey(event.getPlayer().getUniqueId()))
