@@ -1,6 +1,5 @@
 package com.iruixos.waybridge;
 
-import com.iruixos.superintendent.api.SuperintendentService;
 import org.bukkit.plugin.SimpleServicesManager;
 import org.junit.Test;
 
@@ -81,8 +80,8 @@ public class TravelPreparationTest {
 
   @Test public void absentOrBusyProviderLeavesDepartureIndependent() throws Exception {
     var busy = new Admission(false);
-    SuperintendentTravel.prepare(services(null), () -> { throw new AssertionError("No provider"); });
-    SuperintendentTravel.prepare(services(busy), () -> { throw new AssertionError("Busy provider"); });
+    new SuperintendentTravel(AdmissionService.class).prepare(services(null), () -> { throw new AssertionError("No provider"); });
+    new SuperintendentTravel(AdmissionService.class).prepare(services(busy), () -> { throw new AssertionError("Busy provider"); });
     assertEquals(0, busy.releases);
     assertTrue(loads.load(List.of(first), pos -> CompletableFuture.completedFuture(null)).isDone());
   }
@@ -90,7 +89,7 @@ public class TravelPreparationTest {
   @Test public void permitRemainsHeldUntilOutstandingReadsSettleAfterPartialFailure() throws Exception {
     var service = new Admission(true);
     var read = new CompletableFuture<>();
-    SuperintendentTravel.prepare(services(service), () -> loads.load(List.of(first, second), pos -> {
+    new SuperintendentTravel(AdmissionService.class).prepare(services(service), () -> loads.load(List.of(first, second), pos -> {
       if (pos.equals(first)) return read;
       throw new IllegalStateException("World unloading");
     }));
@@ -102,33 +101,43 @@ public class TravelPreparationTest {
 
   @Test public void immediateCompletionAndStartFailureEachReleaseTheirOwnPermit() throws Exception {
     var service = new Admission(true);
-    SuperintendentTravel.prepare(services(service), () -> CompletableFuture.completedFuture(null));
+    new SuperintendentTravel(AdmissionService.class).prepare(services(service), () -> CompletableFuture.completedFuture(null));
     assertEquals(1, service.releases);
-    assertThrows(IllegalArgumentException.class, () -> SuperintendentTravel.prepare(services(service),
+    assertThrows(IllegalArgumentException.class, () -> new SuperintendentTravel(AdmissionService.class).prepare(services(service),
         () -> { throw new IllegalArgumentException("Cannot start"); }));
     assertEquals(2, service.releases);
-    assertThrows(java.sql.SQLException.class, () -> SuperintendentTravel.prepare(services(service),
+    assertThrows(java.sql.SQLException.class, () -> new SuperintendentTravel(AdmissionService.class).prepare(services(service),
         () -> { throw new java.sql.SQLException("Could not verify trip access"); }));
     assertEquals(3, service.releases);
   }
 
-  private static SimpleServicesManager services(SuperintendentService provider) {
+  private static SimpleServicesManager services(AdmissionService provider) {
     return new SimpleServicesManager() {
       @Override public <T> T load(Class<T> type) {
-        assertEquals(SuperintendentService.class, type);
+        assertEquals(AdmissionService.class, type);
         return type.cast(provider);
       }
     };
   }
 
-  private static final class Admission implements SuperintendentService {
+  public interface AdmissionService {
+    Optional<Permit> tryAcquireTravelPreparation();
+
+    interface Permit extends AutoCloseable {
+      @Override void close();
+    }
+  }
+
+  @Test public void incompatibleServiceIsRejectedBeforeStartingWork() {
+    assertThrows(NoSuchMethodException.class, () -> new SuperintendentTravel(Runnable.class));
+  }
+
+  private static final class Admission implements AdmissionService {
     final boolean admit;
     int releases;
     Admission(boolean admit) { this.admit = admit; }
     @Override public Optional<Permit> tryAcquireTravelPreparation() {
       return admit ? Optional.of(() -> releases++) : Optional.empty();
     }
-    @Override public boolean isAmbientAudienceEnabled() { return false; }
-    @Override public boolean allowsAmbientEffects(UUID playerId) { return true; }
   }
 }

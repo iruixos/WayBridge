@@ -87,6 +87,8 @@ public final class WayBridge extends JavaPlugin implements Listener {
   private final java.util.LinkedHashMap<String,Store.Entry> pendingSignRefreshes = new java.util.LinkedHashMap<>();
   private final TravelChunks travelChunks = new TravelChunks(this);
   private final ArrivalChunkLoads arrivalChunks = new ArrivalChunkLoads();
+  private org.bukkit.plugin.Plugin travelProvider;
+  private SuperintendentTravel coordinator;
   private boolean warnedTravelPreparation;
   private BukkitTask refreshWorker;
   private BukkitTask diagnosticWorker;
@@ -831,7 +833,8 @@ public final class WayBridge extends JavaPlugin implements Listener {
   }
 
   private void prepareCountdownDestination(Player player, PendingTeleport pending) {
-    if (!getServer().getPluginManager().isPluginEnabled("Superintendent")) return;
+    var provider = getServer().getPluginManager().getPlugin("Superintendent");
+    if (provider == null || !provider.isEnabled()) return;
     if (pendingTeleports.get(player.getUniqueId()) != pending) return;
     try {
       Location target = pending.route.target().location();
@@ -839,11 +842,15 @@ public final class WayBridge extends JavaPlugin implements Listener {
       var missing = missingArrivalChunks(target, null);
       if (missing.isEmpty()) return;
       // Read the route from SQLite only after the coordinator admits this optional trip.
-      SuperintendentTravel.prepare(getServer().getServicesManager(), () -> {
+      if (travelProvider != provider) {
+        coordinator = SuperintendentTravel.bind(provider);
+        travelProvider = provider;
+      }
+      coordinator.prepare(getServer().getServicesManager(), () -> {
         if (!routeUsable(player, pending.route)) return CompletableFuture.completedFuture(null);
         return loadArrivalChunks(target.getWorld(), missing, null);
       });
-    } catch (LinkageError | SQLException | RuntimeException failure) {
+    } catch (LinkageError | ReflectiveOperationException | SQLException | RuntimeException failure) {
       if (!warnedTravelPreparation) {
         warnedTravelPreparation = true;
         getLogger().warning("Skipping optional countdown preparation: " + failure);
