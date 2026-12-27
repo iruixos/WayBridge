@@ -85,6 +85,9 @@ public final class WayBridge extends JavaPlugin implements Listener {
   private record NetworkKey(String name,UUID owner) {}
   private final java.util.LinkedHashMap<NetworkKey,Long> dirtyNetworks = new java.util.LinkedHashMap<>();
   private final java.util.LinkedHashMap<String,Store.Entry> pendingSignRefreshes = new java.util.LinkedHashMap<>();
+  private final TravelChunks travelChunks = new TravelChunks(this);
+  private final ArrivalChunkLoads arrivalChunks = new ArrivalChunkLoads();
+  private boolean warnedTravelPreparation;
   private BukkitTask refreshWorker;
   private BukkitTask diagnosticWorker;
   private Logger diagnosticLogger;
@@ -810,27 +813,44 @@ public final class WayBridge extends JavaPlugin implements Listener {
         || name.endsWith("_FENCE_GATE");
   }
 
-  // Load the modest footprint around the destination without blocking the tick thread.
-  // A failed neighboring chunk does not prevent selecting a safe loaded alternative.
-  private CompletableFuture<Void> loadArrivalChunks(Location target) {
+  private List<ArrivalChunkLoads.Position> missingArrivalChunks(Location target, TravelChunks.Trip trip) {
     World world = target.getWorld();
-    int radius = Math.max(1, Math.min(8, getConfig().getInt("teleport.safe-arrival.horizontal-radius", 5)));
-    int minX = (target.getBlockX() - radius - 1) >> 4;
-    int maxX = (target.getBlockX() + radius + 1) >> 4;
-    int minZ = (target.getBlockZ() - radius - 1) >> 4;
-    int maxZ = (target.getBlockZ() + radius + 1) >> 4;
-    List<CompletableFuture<?>> futures = new ArrayList<>();
-    for (int cx=minX; cx<=maxX; cx++) for (int cz=minZ; cz<=maxZ; cz++) {
-      if (world.isChunkLoaded(cx, cz)) continue;
-      futures.add(world.getChunkAtAsync(cx, cz, false).handle((chunk, error) -> {
-        if (error != null) getLogger().warning("Unable to load nearby warp-arrival chunk: " + error);
-        // A null result means the chunk is not generated; do not create new terrain.
-        // The candidate search skips chunks that remain unloaded.
-        return null;
-      }));
-    }
-    return CompletableFuture.allOf(futures.toArray(new CompletableFuture<?>[0]));
+    int radius = getConfig().getInt("teleport.safe-arrival.horizontal-radius", 5);
+    return ArrivalChunkLoads.missing(world.getUID(), target.getBlockX(), target.getBlockZ(),
+        radius, trip == null ? world::isChunkLoaded : trip::rememberIfLoaded);
   }
+
+  private CompletableFuture<Void> loadArrivalChunks(World world, List<ArrivalChunkLoads.Position> missing, TravelChunks.Trip trip) {
+    return arrivalChunks.load(missing, position ->
+        travelChunks.load(world, position.x(), position.z()).exceptionally(error -> {
+          getLogger().warning("Unable to load warp-arrival chunk " + position + ": " + error);
+          return null;
+        }), position -> {
+          if (trip != null) trip.remember(position.x(), position.z());
+        });
+  }
+
+  private void prepareCountdownDestination(Player player, PendingTeleport pending) {
+    if (!getServer().getPluginManager().isPluginEnabled("Superintendent")) return;
+    if (pendingTeleports.get(player.getUniqueId()) != pending) return;
+    try {
+      Location target = pending.route.target().location();
+      if (target == null || netherRoof(target.getWorld(), target.getBlockY())) return;
+      var missing = missingArrivalChunks(target, null);
+      if (missing.isEmpty()) return;
+      // Read the route from SQLite only after the coordinator admits this optional trip.
+      SuperintendentTravel.prepare(getServer().getServicesManager(), () -> {
+        if (!routeUsable(player, pending.route)) return CompletableFuture.completedFuture(null);
+        return loadArrivalChunks(target.getWorld(), missing, null);
+      });
+    } catch (LinkageError | SQLException | RuntimeException failure) {
+      if (!warnedTravelPreparation) {
+        warnedTravelPreparation = true;
+        getLogger().warning("Skipping optional countdown preparation: " + failure);
+      }
+    }
+  }
+
   // Location#setDirection expects a direction from the camera (eyes), not the feet.
   // Aim at the visible face of a wall sign rather than the centre of its supporting block.
   private void orientTowardSign(Location arrival, Location signLocation) {
@@ -1240,6 +1260,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
     pendingTeleports.put(id,pending);
     showCountdown(player,seconds);
     playCountdownClick(player);
+    if (seconds == 1) prepareCountdownDestination(player, pending);
     pending.task=Bukkit.getScheduler().runTaskTimer(this,()->{
       if(pendingTeleports.get(id)!=pending)return;
       if(!player.isOnline()||player.isDead()) {cancelCountdown(id,null);return;}
@@ -1254,6 +1275,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
       } else {
         showCountdown(player,pending.remaining);
         playCountdownClick(player);
+        if (pending.remaining == 1) prepareCountdownDestination(player, pending);
       }
     },20L,20L);
   }
@@ -1325,48 +1347,67 @@ public final class WayBridge extends JavaPlugin implements Listener {
       }
       activeTeleports.put(playerId,token);
       teleportOrigins.put(playerId,player.getLocation().clone());
-      loadArrivalChunks(destination).whenComplete((ignored,err)->{
-        if(!isEnabled())return;
-        Bukkit.getScheduler().runTask(this,()->{
-          if(!currentTeleport(player,token))return;
-          try {
-            if(err!=null || !destination.isChunkLoaded()){
-              failTeleport(player,token,"§cCould not load the destination chunk.");return;
-            }
-            if(!routeUsable(player,trip) || reconciliation.classify(trip.target())!=SignReconciliationService.Condition.VALID){
-              failTeleport(player,token,"§cThe Warp, WarpTarget or your access has changed.");return;
-            }
-            Location origin=teleportOrigins.get(playerId);
-            if(origin==null || (getConfig().getBoolean("teleport.countdown.cancel-on-movement",true)
-                && moved(origin,player.getLocation()))){
-              failTeleport(player,token,"§cTeleport cancelled: you moved.");return;
-            }
-            Location arrival=safeArrival(destination);
-            if(arrival==null || !arrivalStillSafe(arrival)){
-              failTeleport(player,token,"§cNo safe arrival location was found near this WarpTarget.");
-              effect(player.getLocation(),"failure");return;
-            }
-            // Candidate chunks are loaded. Commit now on the main thread so there
-            // is no second asynchronous interval after the final identity check.
-            Location departure=player.getLocation().clone();
-            submittedDestinations.put(playerId,arrival.clone());
-            boolean ok=player.teleport(arrival,PlayerTeleportEvent.TeleportCause.PLUGIN);
-            if(!currentTeleport(player,token))return;
-            invalidateTeleport(playerId);
-            if(!ok || !sameDestination(arrival,player.getLocation())){
-              player.sendMessage("§cTeleport cancelled or redirected.");return;
-            }
-            cooldown.put(playerId,System.currentTimeMillis());
-            effect(departure,"teleport-departure");
-            effect(player.getLocation(),"teleport-arrival");
-          }catch(SQLException|RuntimeException ex){
-            getLogger().warning("Warp travel failed: "+ex.getMessage());
-            failTeleport(player,token,"§cTeleportation could not be completed.");
-          }
-        });
-      });
+      loadForDeparture(player,trip,destination,token,true);
     }catch(SQLException|RuntimeException ex){
       invalidateTeleport(playerId);error(ex);player.sendMessage("§cWarp lookup failed.");
+    }
+  }
+
+  private void loadForDeparture(Player player, Store.Trip trip, Location destination,
+                                UUID token, boolean recheck) {
+    var chunks=travelChunks.begin(destination.getWorld());
+    var reads=loadArrivalChunks(destination.getWorld(), missingArrivalChunks(destination,chunks), chunks);
+    chunks.finish(reads,failure->finishTeleport(player,trip,destination,token,recheck,failure));
+  }
+
+  private void finishTeleport(Player player, Store.Trip trip, Location destination,
+                              UUID token, boolean recheck, Throwable failure) {
+    if(!currentTeleport(player,token))return;
+    UUID playerId=player.getUniqueId();
+    try {
+      if(!routeUsable(player,trip)){
+        failTeleport(player,token,"§cThe Warp, WarpTarget or your access has changed.");return;
+      }
+      Location origin=teleportOrigins.get(playerId);
+      if(origin==null || (getConfig().getBoolean("teleport.countdown.cancel-on-movement",true)
+          && moved(origin,player.getLocation()))){
+        failTeleport(player,token,"§cTeleport cancelled: you moved.");return;
+      }
+      if(failure!=null || !destination.isChunkLoaded()){
+        // During a neighbouring upgrade a saved chunk can briefly appear partial.
+        if(failure==null && recheck){loadForDeparture(player,trip,destination,token,false);return;}
+        var target=trip.target();
+        travelChunks.warnUnavailable("WarpTarget in world "+target.world()+" at chunk "
+            +(target.x()>>4)+", "+(target.z()>>4),failure);
+        failTeleport(player,token,"§cCould not load the destination chunk.");return;
+      }
+      if(reconciliation.classify(trip.target())!=SignReconciliationService.Condition.VALID){
+        failTeleport(player,token,"§cThe Warp, WarpTarget or your access has changed.");return;
+      }
+      Location arrival=safeArrival(destination);
+      if(arrival==null && recheck && !missingArrivalChunks(destination, null).isEmpty()){
+        loadForDeparture(player,trip,destination,token,false);return;
+      }
+      if(arrival==null || !arrivalStillSafe(arrival)){
+        failTeleport(player,token,"§cNo safe arrival location was found near this WarpTarget.");
+        effect(player.getLocation(),"failure");return;
+      }
+      // Candidate chunks are loaded. Commit now on the main thread so there
+      // is no second asynchronous interval after the final identity check.
+      Location departure=player.getLocation().clone();
+      submittedDestinations.put(playerId,arrival.clone());
+      boolean ok=player.teleport(arrival,PlayerTeleportEvent.TeleportCause.PLUGIN);
+      if(!currentTeleport(player,token))return;
+      invalidateTeleport(playerId);
+      if(!ok || !sameDestination(arrival,player.getLocation())){
+        player.sendMessage("§cTeleport cancelled or redirected.");return;
+      }
+      cooldown.put(playerId,System.currentTimeMillis());
+      effect(departure,"teleport-departure");
+      effect(player.getLocation(),"teleport-arrival");
+    }catch(SQLException|RuntimeException ex){
+      getLogger().warning("Warp travel failed: "+ex.getMessage());
+      failTeleport(player,token,"§cTeleportation could not be completed.");
     }
   }
 

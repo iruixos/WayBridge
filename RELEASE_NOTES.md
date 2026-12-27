@@ -1,4 +1,28 @@
-# WayBridge 1.0.11
+# WayBridge 1.0.12-dev.3
+
+For Paper 26.4.1 build 88 beta and Java 25. Replace 1.0.12-dev.2 with the new JAR while the server is stopped. Retain the WayBridge folder, registered signs, invitations and settings. Superintendent 0.1.0-dev.2 remains optional.
+
+An unloaded WarpTarget saved on 26.3 could produce “Could not load the destination chunk.” Paper reported the chunk as outdated and returned no result for an existing-only read. WayBridge now checks Paper’s generation state asynchronously, then allows an upgrade only for an `OUTDATED` result. This covers both ordinary departures and optional countdown preparation. The search skips chunks reported as `PARTIAL` or `NOT_GENERATED`. It uses no travel tickets.
+
+Departure rechecks the route, player, permissions, target sign and safe landing. A chunk that drops out between reads can be refreshed without generation. A temporarily incomplete destination gets at most one more pass. Persistent failures produce a rate-limited console warning identifying the world and destination chunk.
+
+All 20 Maven tests passed. Native tests reproduced the failure with 1.0.12-dev.2 and exercised the fix on upgraded 26.3 worlds, including a wall sign using `[WP]` and a `[WPT]` at a four-chunk corner. Tests covered single-player countdowns with and without Superintendent, missing terrain, unsafe landings, permission changes, cancellation, repeat trips, a restart and cross-world travel.
+
+# WayBridge 1.0.12-dev.2
+
+Built with JDK 25 against Paper API `26.4.1.build.88-beta`. The plugin declares `api-version: 26.4.1`. Keep the previous JAR for older servers.
+
+This update continues 1.0.12-dev.1 with Superintendent 0.1.0-dev.2 as an optional runtime integration. Existing sign records, permissions and travel settings carry forward.
+
+All 15 Maven tests passed. On Paper build 88, sign registration, protected supports, Nether destination checks and cross-world travel passed. The native countdown tests covered unauthorized clicks, revoked access, cancellation and fallback. Preparation finished earlier on three permitted routes. Arrival ticks were the same with and without preparation.
+
+# WayBridge 1.0.12-dev.1
+
+Paper 26.4 build 58 and Java 25. This development build adds optional countdown preparation through Superintendent 0.1.0-dev.1. A permit allows an authorized trip to request existing destination chunks during the final second. Concurrent requests for the same chunk share the outstanding read. The ordinary travel path rechecks the destination, permissions and safe landing and can load any chunks still missing at departure.
+
+Install this WayBridge build on the test server to try the travel pilot. The Superintendent server configuration controls admission. WayBridge also runs independently with its normal countdown and departure behavior.
+
+## WayBridge 1.0.11
 
 WayBridge now releases expired travel cooldown entries during its existing sign refresh task. A player who reconnects during a cooldown keeps the remaining time.
 

@@ -1,10 +1,10 @@
 # WayBridge
 
-**1.0.11** · Paper 26.3 build 270 · Java 25
+**1.0.12-dev.3** · Paper 26.4.1 build 88 beta · Java 25
 
 **Protected, sign-based teleportation for Minecraft Paper.** Create named destinations, link Warp signs anywhere on the same server, and travel between worlds with public or invitation-only access.
 
-**Requirements:** Paper 26.3 · Java 25 · Optional WorldGuard integration · Maven for building from source.
+**Requirements:** Paper 26.4.1 · Java 25 · Optional WorldGuard integration · Maven for building from source.
 
 ## Features
 
@@ -26,18 +26,20 @@
 
 ## Installation
 
-1. Download or build the **shaded** WayBridge JAR.
+1. Download or build the WayBridge JAR.
 2. Stop the Paper server; place the JAR in `plugins/`.
 3. Start the server. WayBridge creates `plugins/WayBridge/config.yml` and its SQLite data file (`plugins/WayBridge/data.db`).
 4. Optionally configure settings, then restart as appropriate.
 
-**Build from source:** Install JDK 25 and Maven, then run:
+To build from source, install JDK 25 and Maven. Run `mvn install` in the Superintendent 0.1.0-dev.2 project first to make its integration API available, then build WayBridge.
 
 ```bash
 mvn clean package
 ```
 
-Install the shaded JAR produced in `target/`. WorldGuard and Mark & Mantle are optional on the server; their integrations do not require either plugin to be installed. WorldGuard is a provided compile-time dependency.
+Install the WayBridge JAR produced in `target/`. WorldGuard, Mark & Mantle and Superintendent are optional server plugins.
+
+With Superintendent travel preparation enabled, an authorized trip can begin loading its existing destination chunks in the final second of the countdown. Trips still recheck the signs, access and landing area at departure. Paper can unload prepared chunks normally. The standard trip loader also handles declined preparation, cancellations followed by a new trip, and arrivals after a chunk has unloaded.
 
 ## Create a WarpTarget
 
@@ -218,7 +220,9 @@ Website: https://help.iruixos.com
 
 ### Safe-arrival safety rules
 
-The arrival search stays bounded by `teleport.safe-arrival.horizontal-radius` and `vertical-radius`. It requires a 2×2 footprint, dry collision-free headroom, full-height standing surfaces and a valid world-border position. Nearby chunks are loaded asynchronously only if already generated; WayBridge does not generate new chunks solely to find an arrival location.
+The arrival search stays bounded by `teleport.safe-arrival.horizontal-radius` and `vertical-radius`. It requires a 2×2 footprint, dry collision-free headroom, full-height standing surfaces and a valid world-border position. WayBridge checks unloaded chunks asynchronously. Paper may need to upgrade saved 26.3 terrain on its first visit. Only a chunk reported as `OUTDATED` gets upgrade permission. Chunks reported as `PARTIAL` or `NOT_GENERATED` are skipped. The search uses no force-load tickets and never requests generation as a fallback for a failed read.
+
+If the sign was valid before the server upgrade, leave its registration in place. An unavailable destination gets one bounded recheck. If it still fails, check the console for the destination world ID and chunk coordinates. Load failures and unsafe landings produce different player messages. A console warning for unavailable terrain is limited to one per 30 seconds.
 
 
 ### Temporary and explosive sign supports (1.0.6)
