@@ -42,7 +42,11 @@ final class WayBridgeTabCompleter implements TabCompleter {
       if (!sender.hasPermission("waybridge.admin")) return List.of();
       if (args.length == 2) return matches(List.of("info", "clear", "confirm"),args[1]);
       if ((args[1].equalsIgnoreCase("info")||args[1].equalsIgnoreCase("clear")) && args.length >= 3) {
-        try { return matches(store.reservations(),String.join(" ",java.util.Arrays.copyOfRange(args,2,args.length))); }
+        try {
+          String[] words = java.util.Arrays.copyOfRange(args, 1, args.length);
+          return matches(store.reservations(), InviteArguments.target(words,true)).stream()
+              .map(name -> InviteArguments.completion(name, words)).toList();
+        }
         catch(SQLException ex){return List.of();}
       }
       // Confirmation tokens are presented only in the interactive preview.
@@ -76,17 +80,12 @@ final class WayBridgeTabCompleter implements TabCompleter {
   }
 
   private List<String> targetSuggestions(Player player, String prefix) {
-    try {
-      List<String> targets = new ArrayList<>();
-      for (Store.Entry e : store.all()) {
-        if (e.kind().equals("TARGET") && (e.owner().equals(player.getUniqueId()) || player.hasPermission("waybridge.admin"))) {
-          targets.add(e.name());
-        }
-      }
-      return matches(targets, prefix);
-    } catch (SQLException ex) {
-      return List.of(); // Never expose information or spam errors from a tab request.
-    }
+    boolean admin = player.hasPermission("waybridge.admin");
+    return store.targets().stream()
+        .filter(e -> admin || e.owner().equals(player.getUniqueId()))
+        .map(Store.Entry::name)
+        .filter(name -> name.regionMatches(true, 0, prefix, 0, prefix.length()))
+        .toList();
   }
 
   private List<String> playerSuggestions(Player player, String action, String targetName, String prefix) {

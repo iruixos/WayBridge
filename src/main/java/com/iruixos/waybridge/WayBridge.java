@@ -185,7 +185,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
     repair=new Repair(this,store,reconciliation);
     migration.resumeJournals();
     for (World world:Bukkit.getWorlds()) {
-      for (var chunk:world.getLoadedChunks()) pendingRefreshChunks.put(new ChunkKey(world.getUID(),chunk.getX(),chunk.getZ()),0L);
+      for (var chunk : world.getLoadedChunks()) queueChunk(world.getUID(), chunk.getX(), chunk.getZ());
     }
     Objects.requireNonNull(getCommand("waybridge")).setExecutor((sender,cmd,label,args)->{
       if(args.length==0||args[0].equalsIgnoreCase("help")) {
@@ -246,14 +246,11 @@ public final class WayBridge extends JavaPlugin implements Listener {
         reloadConfig();sender.sendMessage("§aWayBridge configuration reloaded.");return true;
       }
       if(args[0].equalsIgnoreCase("list")) {
-        try {
-          List<Store.Entry> targets=store.all().stream().filter(e->e.kind().equals("TARGET"))
-              .sorted(Comparator.comparing(Store.Entry::name,String.CASE_INSENSITIVE_ORDER)).toList();
-          sender.sendMessage(Component.text("[WayBridge] ",NamedTextColor.AQUA)
-              .append(Component.text("Registered WarpTargets ("+targets.size()+"):",NamedTextColor.WHITE)));
-          if(targets.isEmpty())sender.sendMessage("§7No WarpTargets are registered.");
-          for(Store.Entry e:targets)sender.sendMessage("§7• §5"+e.name()+" §7("+e.x()+", "+e.y()+", "+e.z()+")");
-        }catch(SQLException ex){error(ex);sender.sendMessage("§cUnable to list warp targets.");}
+        var targets = store.targets();
+        sender.sendMessage(Component.text("[WayBridge] ",NamedTextColor.AQUA)
+            .append(Component.text("Registered WarpTargets ("+targets.size()+"):",NamedTextColor.WHITE)));
+        if (targets.isEmpty()) sender.sendMessage("§7No WarpTargets are registered.");
+        for (Store.Entry e : targets) sender.sendMessage("§7• §5"+e.name()+" §7("+e.x()+", "+e.y()+", "+e.z()+")");
         return true;
       }
       if(args[0].equalsIgnoreCase("inspect")) {
@@ -268,7 +265,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
               .append(Component.text("\""+e.name()+"\"",NamedTextColor.DARK_PURPLE)));
           p.sendMessage("§7Physical source: §f"+reconciliation.classify(e).name().toLowerCase(Locale.ROOT)
               +" §7| Registration: §fpresent");
-          Store.Entry target=e.kind().equals("TARGET")?e:store.target(e.name());
+          Store.Entry target=e.kind().equals("TARGET")?e:store.cachedTarget(e.name());
           boolean linked=target!=null && (e.kind().equals("TARGET") || store.validLink(e,target));
           p.sendMessage("§7Link identity: §f"+(linked?"current":"missing or changed"));
           if(!linked)return true;
@@ -359,14 +356,10 @@ public final class WayBridge extends JavaPlugin implements Listener {
     }
     getLogger().info(border);
     getLogger().info("");
-    try {
-      long targets = store.all().stream().filter(e -> e.kind().equals("TARGET")).count();
-      long warps = store.all().stream().filter(e -> e.kind().equals("WARP")).count();
-      getLogger().info("Loaded " + targets + " warp target" + (targets == 1 ? "" : "s")
+    int targets = store.targets().size();
+    int warps = store.signCount() - targets;
+    getLogger().info("Loaded " + targets + " warp target" + (targets == 1 ? "" : "s")
         + ", " + warps + " warp sign" + (warps == 1 ? "" : "s"));
-    } catch (SQLException ex) {
-      getLogger().warning("Could not count registered signs: " + ex.getMessage());
-    }
   }
   @Override public void onDisable(){if(repair!=null)repair.clear();if(refreshWorker!=null)refreshWorker.cancel();if(diagnosticWorker!=null)diagnosticWorker.cancel();pendingRefreshChunks.clear();dirtyNetworks.clear();pendingSignRefreshes.clear();if(reconciliation!=null)reconciliation.clear();activeTeleports.clear();teleportOrigins.clear();submittedDestinations.clear();for(UUID id:new ArrayList<>(pendingTeleports.keySet())) cancelCountdown(id,null);privacySelections.clear();relinkSelections.clear();pendingReservations.clear();if(migration!=null)migration.stop();if(store!=null)try{store.close();}catch(Exception e){getLogger().warning(e.toString());}closeDiagnosticLogging();}
   private void error(Exception ex){getLogger().severe("Database error: "+ex);}
@@ -448,10 +441,15 @@ public final class WayBridge extends JavaPlugin implements Listener {
   }
 
   private void processRefreshQueue() {
-    if (!cooldown.isEmpty() && Bukkit.getCurrentTick() % 1200 == 0) {
+    if (Bukkit.getCurrentTick() % 1200 == 0) {
       long now=System.currentTimeMillis(), duration=teleportCooldownMillis();
       cooldown.values().removeIf(last -> now-last >= duration);
+      privacySelections.values().removeIf(selection -> selection.expiresAt() < now);
+      relinkSelections.values().removeIf(expiry -> expiry < now);
+      pendingReservations.values().removeIf(reservation -> reservation.expiresAt() < now);
+      repair.expire(now);
     }
+    if (pendingRefreshChunks.isEmpty() && dirtyNetworks.isEmpty() && pendingSignRefreshes.isEmpty()) return;
     int chunkBudget=Math.max(1,Math.min(8,getConfig().getInt("performance.chunk-lookups-per-tick",1)));
     int signBudget=Math.max(1,Math.min(64,getConfig().getInt("performance.sign-refreshes-per-tick",4)));
     int limit=Math.max(128,getConfig().getInt("performance.max-pending-signs",4096));
@@ -564,7 +562,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
       return;
     }
     try {
-      Store.Entry target=e.kind().equals("TARGET")?e:store.target(e.name());
+      Store.Entry target=e.kind().equals("TARGET")?e:store.cachedTarget(e.name());
       int linkCount=e.kind().equals("TARGET")?store.linkedCount(e):0;
       boolean connected=e.kind().equals("TARGET")?linkCount>0:target!=null&&store.validLink(e,target);
       boolean privateTarget=target!=null&&(e.kind().equals("TARGET")||connected)&&store.isPrivate(target);
@@ -880,12 +878,17 @@ public final class WayBridge extends JavaPlugin implements Listener {
   private void refreshTargetSign(Store.Entry target) {
     enqueueSign(target);
   }
-  void refresh(String name,UUID owner){
-    try {
-      Store.Entry target=store.target(name);
-      if(target!=null&&target.owner().equals(owner))enqueueSign(target);
-      dirtyNetworks.put(new NetworkKey(name.toLowerCase(Locale.ROOT),owner),0L);
-    }catch(SQLException ex){error(ex);}
+  void removed(Store.Entry e) {
+    pendingSignRefreshes.remove(e.position());
+    signUpdateWarnings.remove(e.position());
+    if (e.kind().equals("TARGET")) refresh(e.name(), e.owner());
+    else enqueueSign(store.cachedTarget(e.name()));
+  }
+
+  void refresh(String name, UUID owner) {
+    Store.Entry target = store.cachedTarget(name);
+    if (target != null && target.owner().equals(owner)) enqueueSign(target);
+    dirtyNetworks.put(new NetworkKey(name.toLowerCase(Locale.ROOT), owner), 0L);
   }
   @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void create(SignChangeEvent event){
     if(event.getSide()!=org.bukkit.block.sign.Side.FRONT)return;
@@ -923,7 +926,9 @@ public final class WayBridge extends JavaPlugin implements Listener {
         if(!actual.equalsIgnoreCase(header) || !plain.serialize(front.line(1)).trim().equalsIgnoreCase(name))return;
         Store.Entry e=new Store.Entry(target?"TARGET":"WARP",name,p.getUniqueId(),b.getWorld().getUID(),b.getX(),b.getY(),b.getZ(),target?null:t.owner());
         store.add(e,requestedPrivate);
-        enqueueSign(e);refresh(name,target?p.getUniqueId():t.owner());
+        enqueueSign(e);
+        if (target) refresh(name, p.getUniqueId());
+        else enqueueSign(t);
         effect(b.getLocation(),target?"target-created":"link-created");
         if(warp)effect(t.location(),"linked-target");
         registrationMessage(p,e,true);
@@ -1054,7 +1059,9 @@ public final class WayBridge extends JavaPlugin implements Listener {
   public void fadeSupport(BlockFadeEvent event){watchAttachedSigns(event.getBlock(),"support fade");}
   @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true)
   public void fluidChange(BlockFromToEvent event){
-    if(signMaterial(event.getToBlock().getType()))queueReconciliation(event.getToBlock(),"fluid displacement");
+    Block to = event.getToBlock();
+    if (at(to) != null && to.getWorld().isChunkLoaded(to.getX() >> 4, to.getZ() >> 4)
+        && signMaterial(to.getType())) queueReconciliation(to, "fluid displacement");
   }
   @EventHandler(priority=EventPriority.LOWEST) public void protectBreak(BlockBreakEvent event){
     if(supportsRegisteredSign(event.getBlock())) {
@@ -1076,7 +1083,8 @@ public final class WayBridge extends JavaPlugin implements Listener {
         if(event.getBlock().getState() instanceof Sign)return;
         try{
           if(generation==null || !generation.equals(store.registrationId(e)))return;
-          store.remove(e);refresh(e.name(),e.kind().equals("TARGET")?e.owner():e.targetOwner());
+          store.remove(e);
+          removed(e);
           registrationMessage(event.getPlayer(),e,false);
           effect(event.getBlock().getLocation(),"unlinked");
           if(e.kind().equals("TARGET")){
@@ -1149,7 +1157,8 @@ public final class WayBridge extends JavaPlugin implements Listener {
           }
           if(!store.relink(warp,target)){p.sendMessage("§cUnable to relink; the sign may already be connected.");return;}
           relinkSelections.remove(p.getUniqueId());
-          refresh(target.name(),target.owner());
+          enqueueSign(warp);
+          enqueueSign(target);
           p.sendMessage(Component.text("[WayBridge]: ",NamedTextColor.AQUA)
               .append(Component.text("Relinked Warp sign to ",NamedTextColor.WHITE))
               .append(Component.text("\""+target.name()+"\"",NamedTextColor.DARK_PURPLE))
@@ -1177,7 +1186,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
     Store.Entry e=at(clicked);
     if(e==null) {
       if(event.getAction()==Action.RIGHT_CLICK_BLOCK && event.getHand()==EquipmentSlot.HAND
-          && clicked.getState() instanceof Sign oldSign) {
+          && signMaterial(clicked.getType()) && clicked.getState() instanceof Sign oldSign) {
         String header=net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText()
             .serialize(oldSign.getSide(org.bukkit.block.sign.Side.FRONT).line(0)).trim();
         if(warpHeader(header)||targetHeader(header)) {
@@ -1218,13 +1227,15 @@ public final class WayBridge extends JavaPlugin implements Listener {
     Long last=cooldown.get(p.getUniqueId());
     if(last!=null && System.currentTimeMillis()-last<teleportCooldownMillis())return;
     try{
-      Store.Entry t=store.target(e.name());if(t==null||!store.validLink(e,t)){missingWarpMessage(p,e);enqueueSign(e);return;}
-      if(!store.allowed(t,p.getUniqueId())&&!admin(p)){p.sendMessage("§cYou do not have permission to use this private WarpTarget.");return;}
       if(activeTeleports.containsKey(p.getUniqueId())||pendingTeleports.containsKey(p.getUniqueId())) {
         p.sendMessage("§eYou already have a teleport pending.");return;
       }
-      Store.Trip route=store.captureTrip(e,t);
-      if(route==null){missingWarpMessage(p,e);return;}
+      Store.Entry t = store.cachedTarget(e.name());
+      Store.Trip route = store.captureTrip(e, t);
+      if (route == null) { missingWarpMessage(p,e); enqueueSign(e); return; }
+      if (!admin(p) && !store.allowed(t,p.getUniqueId())) {
+        p.sendMessage("§cYou do not have permission to use this private WarpTarget."); return;
+      }
       if(getConfig().getBoolean("teleport.countdown.enabled",true)
           && getConfig().getInt("teleport.countdown.seconds",5)>0) {
         beginCountdown(p,route);
@@ -1422,6 +1433,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
     return a!=null && b!=null && a.getWorld()==b.getWorld() && a.distanceSquared(b)<1.0e-8;
   }
   @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void countdownMove(PlayerMoveEvent event) {
+    if (pendingTeleports.isEmpty() && activeTeleports.isEmpty()) return;
     if(!getConfig().getBoolean("teleport.countdown.cancel-on-movement",true))return;
     UUID id=event.getPlayer().getUniqueId();
     PendingTeleport pending=pendingTeleports.get(id);
@@ -1435,6 +1447,7 @@ public final class WayBridge extends JavaPlugin implements Listener {
     }
   }
   @EventHandler(priority=EventPriority.MONITOR,ignoreCancelled=true) public void countdownDamage(EntityDamageEvent event) {
+    if (pendingTeleports.isEmpty() && activeTeleports.isEmpty()) return;
     if(event.getEntity() instanceof Player player && getConfig().getBoolean("teleport.countdown.cancel-on-damage",true)) {
       cancelCountdown(player.getUniqueId(),player,"§cTeleport cancelled: you took damage.");
       if(activeTeleports.containsKey(player.getUniqueId())) {
@@ -1476,9 +1489,15 @@ public final class WayBridge extends JavaPlugin implements Listener {
       }
     } finally{physicsLookupNanos+=System.nanoTime()-started;physicsLookups++;}
   }
-  @EventHandler public void chunk(ChunkLoadEvent event){
-    if(reconciliation!=null)reconciliation.onChunkLoad(event.getWorld().getUID(),event.getChunk().getX(),event.getChunk().getZ());
-    ChunkKey key=new ChunkKey(event.getWorld().getUID(),event.getChunk().getX(),event.getChunk().getZ());
-    pendingRefreshChunks.put(key,0L);
+  private void queueChunk(UUID world, int x, int z) {
+    // Recorded at commit time. Terrain without registrations needs no SQLite page.
+    if (store.hasSigns(world, x, z)) pendingRefreshChunks.put(new ChunkKey(world, x, z), 0L);
+  }
+
+  @EventHandler public void chunk(ChunkLoadEvent event) {
+    UUID world = event.getWorld().getUID();
+    int x = event.getChunk().getX(), z = event.getChunk().getZ();
+    if (reconciliation != null) reconciliation.onChunkLoad(world, x, z);
+    queueChunk(world, x, z);
   }
 }

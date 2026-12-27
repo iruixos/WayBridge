@@ -32,6 +32,7 @@ final class Repair {
   private static final int EXPIRY_SECONDS=60;
 
   Repair(WayBridge plugin,Store store,SignReconciliationService reconciliation){this.plugin=plugin;this.store=store;this.reconciliation=reconciliation;}
+  void expire(long now) { previews.values().removeIf(p -> p.expires() < now); }
   void clear(){previews.clear();lastScan=List.of();}
   private void say(CommandSender sender,String message){sender.sendMessage("§b[WayBridge]: §f"+message);}
   private String actor(CommandSender sender){return sender instanceof org.bukkit.entity.Player p?p.getUniqueId().toString():"CONSOLE";}
@@ -58,7 +59,7 @@ final class Repair {
     List<Candidate> results=new ArrayList<>();
     for(Store.Entry entry:store.all()){
       SignReconciliationService.Condition state=check(entry);
-      String id=store.cleanupIdentity(entry);
+      String id = state == SignReconciliationService.Condition.MISSING ? store.cleanupIdentity(entry) : null;
       results.add(new Candidate(entry,id,state));
     }
     lastScan=List.copyOf(results);
@@ -99,14 +100,14 @@ final class Repair {
     if(preview==null||System.currentTimeMillis()>preview.expires()||!preview.token().toString().equals(submitted)){
       say(sender,"Confirmation expired or invalid. Run /waybridge repair cleanup again.");return;
     }
-    List<Store.Entry> eligible=new ArrayList<>();
+    List<Candidate> eligible=new ArrayList<>();
     int skipped=0;
     for(Candidate candidate:preview.missing()){
       if(candidate.entry().location()==null){skipped++;continue;}
       Store.Entry current=store.at(candidate.entry().location());
       if(current!=null&&current.equals(candidate.entry())
           &&java.util.Objects.equals(store.cleanupIdentity(current),candidate.targetId())
-          &&check(current)==SignReconciliationService.Condition.MISSING)eligible.add(current);
+          &&check(current)==SignReconciliationService.Condition.MISSING)eligible.add(candidate);
       else skipped++;
     }
     if(eligible.isEmpty()){say(sender,"No registrations remain eligible for cleanup. Skipped "+skipped+" changed/unavailable entries.");return;}
@@ -115,14 +116,9 @@ final class Repair {
     File backup=new File(folder,"before-"+LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS"))+".db");
     store.backup(backup);
     int removed=0;
-    for(Store.Entry entry:eligible){
-      // Each removal is transactional and rechecked immediately before execution.
-      Store.Entry current=store.at(entry.location());
-      Candidate original=preview.missing().stream().filter(c->c.entry().equals(entry)).findFirst().orElse(null);
-      if(current==null||!current.equals(entry)||original==null
-          ||!java.util.Objects.equals(store.cleanupIdentity(current),original.targetId())
-          ||check(current)!=SignReconciliationService.Condition.MISSING){skipped++;continue;}
-      if(reconciliation.cleanupIfMissing(current, original.targetId(), null))removed++;
+    for (Candidate original : eligible) {
+      // Reconciliation compares the registration, link identity and physical sign again.
+      if (reconciliation.cleanupIfMissing(original.entry(), original.targetId(), null)) removed++;
       else skipped++;
     }
     plugin.getLogger().warning("Repair cleanup by "+sender.getName()+": removed "+removed+" stale registrations, skipped "+skipped+"; pre-cleanup backup "+backup.getPath());

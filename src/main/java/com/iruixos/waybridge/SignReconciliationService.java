@@ -55,7 +55,7 @@ final class SignReconciliationService {
   void queue(Block signBlock, String reason) {
     if(!signBlock.getWorld().isChunkLoaded(signBlock.getX()>>4,signBlock.getZ()>>4))return;
     try {
-      Store.Entry snapshot=store.at(signBlock.getLocation());
+      Store.Entry snapshot = store.cachedAt(signBlock.getWorld().getUID(), signBlock.getX(), signBlock.getY(), signBlock.getZ());
       if(snapshot==null)return;
       String key=snapshot.position();
       if(pending.containsKey(key))return;
@@ -104,12 +104,13 @@ final class SignReconciliationService {
         ||classify(current)!=Condition.MISSING)return false;
     store.remove(current);
     reportedMissing.remove(snapshot.position());
-    plugin.refresh(current.name(),"TARGET".equals(current.kind())?current.owner():current.targetOwner());
+    plugin.removed(current);
     if(reason!=null)logEnvironmentalCleanup(current,world,reason);
     return true;
   }
 
   void watchAttachedSigns(Block support, String reason) {
+    if (!store.maySupportSign(support.getWorld().getUID(), support.getX(), support.getY(), support.getZ())) return;
     if(!support.getWorld().isChunkLoaded(support.getX()>>4,support.getZ()>>4))return;
     for(org.bukkit.block.BlockFace face:new org.bukkit.block.BlockFace[]{
         org.bukkit.block.BlockFace.UP,org.bukkit.block.BlockFace.DOWN,
@@ -117,13 +118,15 @@ final class SignReconciliationService {
         org.bukkit.block.BlockFace.EAST,org.bukkit.block.BlockFace.WEST}) {
       Block neighbour=support.getRelative(face);
       if(!neighbour.getWorld().isChunkLoaded(neighbour.getX()>>4,neighbour.getZ()>>4))continue;
-      if(!(neighbour.getState() instanceof Sign))continue;
+      if (store.cachedAt(neighbour.getWorld().getUID(),neighbour.getX(),neighbour.getY(),neighbour.getZ()) == null
+          || !(neighbour.getState() instanceof Sign)) continue;
       if(WayBridge.attachedTo(neighbour,support))queue(neighbour,reason);
     }
   }
 
   /** Resume observed environmental changes when their chunk returns. */
   void onChunkLoad(UUID world,int chunkX,int chunkZ) {
+    if (pending.isEmpty()) return;
     List<String> matching=new ArrayList<>();
     for(var entry:pending.entrySet()) {
       Store.Entry sign=entry.getValue().snapshot();
