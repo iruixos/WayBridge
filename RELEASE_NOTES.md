@@ -1,8 +1,12 @@
 # WayBridge release history
 
-[Current release · WayBridge 1.1.1](RELEASE-NOTES-1.1.1.md) · [Installation and updating](README.md#installation-and-updating)
+[Current release · WayBridge 1.1.2](RELEASE-NOTES-1.1.2.md) · [Installation and updating](README.md#installation-and-updating)
 
 The following notes describe earlier builds and their original requirements.
+
+## [WayBridge 1.1.1](RELEASE-NOTES-1.1.1.md)
+
+Safer landings near the front of warp signs, including slabs, paths, farmland and signs obscured by trapdoors.
 
 ## [WayBridge 1.1.0](RELEASE-NOTES-1.1.0.md)
 

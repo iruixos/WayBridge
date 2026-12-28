@@ -21,9 +21,9 @@
 
 Name a destination on one sign and put a shortcut to it anywhere else on the server. Connect a public market to every town, or invite a few friends to use a private route home. Right-click a Warp sign to travel, even between worlds.
 
-**WayBridge 1.1.1** runs on **Paper 26.4.1** with **Java 25**. Tested on build 88 beta. Players can use a vanilla **Minecraft Java Edition 26.4.1** client.
+**WayBridge 1.1.2** runs on **Paper 26.4.1** with **Java 25**. Tested on build 88 beta. Players can use a vanilla **Minecraft Java Edition 26.4.1** client.
 
-[Published downloads](https://github.com/iruixos/WayBridge/releases) · [Installation](#installation-and-updating) · [Your first route](#your-first-route) · [Commands](#commands) · [Release notes](RELEASE-NOTES-1.1.1.md)
+[Published downloads](https://github.com/iruixos/WayBridge/releases) · [Installation](#installation-and-updating) · [Your first route](#your-first-route) · [Commands](#commands) · [Release notes](RELEASE-NOTES-1.1.2.md)
 
 <img src="assets/section-divider.svg" alt="" width="100%" />
 
@@ -70,9 +70,11 @@ When a target disappears, its departure signs keep the original identity and res
 
 ## Installation and updating
 
+This release includes a detached Ed25519 signature. For a manual install, keep `waybridge-1.1.2.jar.sig` beside `waybridge-1.1.2.jar` in `plugins/` for VanillaPlusSuite’s verified plugin list. [iruixos Courier](https://github.com/iruixos/Courier) verifies and retains the signature when it stages an update.
+
 1. Stop Paper. Back up every world and the entire `plugins/WayBridge/` folder together. Keep the old server and plugin versions with that backup.
-2. Put **`waybridge-1.1.1.jar`** in `plugins/`. Remove the previous WayBridge JAR. Keep `data.db`, `config.yml` and all backup and recovery folders in place.
-3. Start Paper 26.4.1 on Java 25. Check the console for `WayBridge v1.1.1` and the expected target and sign counts. Compare custom settings with the [default configuration](src/main/resources/config.yml).
+2. Put **`waybridge-1.1.2.jar`** in `plugins/`. Remove the previous WayBridge JAR. Keep `data.db`, `config.yml` and all backup and recovery folders in place.
+3. Start Paper 26.4.1 on Java 25. Check the console for `WayBridge v1.1.2` and the expected target and sign counts. Compare custom settings with the [default configuration](src/main/resources/config.yml).
 4. Test one public and one private route. For a 26.3 upgrade, include a destination in a different world that nobody has visited since the upgrade.
 
 A new installation creates its settings and SQLite database on startup. An unreadable configuration or inconsistent target access record stops activation. Preserve the files and check the console before restarting. To revert a world upgrade, restore the matching worlds, data, JARs and server from the same stopped-server backup.
@@ -203,15 +205,15 @@ Use JDK 25 and Maven. The [POM](pom.xml) pins the Paper API to `26.4.1.build.88-
 
 ```bash
 mvn clean verify
-python3 tools/verify-release.py --tag release-1.1.1
+python3 tools/verify-release.py --tag release-1.1.2
 ```
 
 To prepare the release from a clean, committed `main` checkout, use Git and Python 3.10 or newer.
 
 ```bash
-python3 tools/verify-release.py --build --tag release-1.1.1
+python3 tools/verify-release.py --build --tag release-1.1.2
 ```
 
-This builds the exact Git archive and checks the proposed tag, metadata, Java target, resources and classes. It writes `target/waybridge-1.1.1.jar` and `target/waybridge-1.1.1-source.zip` and prints their SHA-256 checksums. An existing local tag must identify the same commit. Tagging and publication are separate steps.
+This builds the exact Git archive and checks the proposed tag, metadata, Java target, resources and classes. It writes `target/waybridge-1.1.2.jar` and `target/waybridge-1.1.2-source.zip` and prints their SHA-256 checksums. An existing local tag must identify the same commit. Tagging and publication are separate steps.
 
-[Release notes](RELEASE-NOTES-1.1.1.md) · [Earlier versions](RELEASE_NOTES.md) · [MIT licence](LICENSE)
+[Release notes](RELEASE-NOTES-1.1.2.md) · [Earlier versions](RELEASE_NOTES.md) · [MIT licence](LICENSE)
