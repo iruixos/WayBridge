@@ -6,11 +6,11 @@
 
     <groupId>com.iruixos</groupId>
     <artifactId>waybridge</artifactId>
-    <version>1.1.0</version>
+    <version>1.1.1</version>
     <packaging>jar</packaging>
 
     <properties>
-        <project.build.outputTimestamp>2026-12-27T20:19:08Z</project.build.outputTimestamp>
+        <project.build.outputTimestamp>2026-12-28T02:17:34Z</project.build.outputTimestamp>
         <paper.version>26.4.1.build.88-beta</paper.version>
         <maven.compiler.release>25</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

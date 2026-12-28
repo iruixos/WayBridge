@@ -54,7 +54,7 @@ final class WarpTravel implements Listener {
 
   private final Map<UUID, Flight> activeTeleports = new HashMap<>();
 
-  private record Submission(Flight token, Store.Trip route, Location arrival) {}
+  private record Submission(Flight token, Store.Trip route, ArrivalSearch.Landing landing) {}
 
   // Only populated during the synchronous call to Player.teleport. Nested events can
   // invalidate a trip, so the original intent must survive until that call returns.
@@ -102,6 +102,11 @@ final class WarpTravel implements Listener {
   private final ArrivalSearch search = new ArrivalSearch();
 
   Location safeArrival(Location sign) {
+    var landing = findLanding(sign);
+    return landing == null ? null : landing.location();
+  }
+
+  private ArrivalSearch.Landing findLanding(Location sign) {
     return search.find(
         sign,
         plugin.getConfig().getInt("teleport.safe-arrival.horizontal-radius", 5),
@@ -426,12 +431,12 @@ final class WarpTravel implements Listener {
         failTeleport(player, token, "§cThe Warp, WarpTarget or your access has changed.");
         return;
       }
-      Location arrival = safeArrival(destination);
-      if (arrival == null && recheck && !missingArrivalChunks(destination, null).isEmpty()) {
+      var landing = findLanding(destination);
+      if (landing == null && recheck && !missingArrivalChunks(destination, null).isEmpty()) {
         loadForDeparture(player, trip, destination, token, false);
         return;
       }
-      if (arrival == null || !search.stillSafe(arrival)) {
+      if (!search.stillSafe(landing)) {
         failTeleport(player, token, "§cNo safe arrival location was found near this WarpTarget.");
         plugin.effect(player.getLocation(), "failure");
         return;
@@ -439,10 +444,11 @@ final class WarpTravel implements Listener {
       // Candidate chunks are loaded. Commit now on the main thread so there
       // is no second asynchronous interval after the final identity check.
       Location departure = player.getLocation().clone();
+      Location arrival = landing.location();
       boolean ok;
-      submissions.put(playerId, new Submission(token, trip, arrival.clone()));
+      submissions.put(playerId, new Submission(token, trip, landing));
       try {
-        ok = player.teleport(arrival, PlayerTeleportEvent.TeleportCause.PLUGIN);
+        ok = player.teleport(arrival.clone(), PlayerTeleportEvent.TeleportCause.PLUGIN);
       } finally {
         submissions.remove(playerId);
       }
@@ -463,7 +469,7 @@ final class WarpTravel implements Listener {
 
   private boolean submitted(UUID id, Location to) {
     Submission submission = submissions.get(id);
-    return submission != null && sameDestination(submission.arrival(), to);
+    return submission != null && sameDestination(submission.landing().location(), to);
   }
 
   // A listener can change the destination, terrain, permissions or route while
@@ -478,11 +484,11 @@ final class WarpTravel implements Listener {
     if (sent == null) return;
     try {
       if (currentTeleport(player, sent.token())
-          && sameDestination(sent.arrival(), event.getTo())
+          && sameDestination(sent.landing().location(), event.getTo())
           && routeUsable(player, sent.route())
           && reconciliation.classify(sent.route().target())
               == SignReconciliationService.Condition.VALID
-          && search.stillSafe(sent.arrival())) return;
+          && search.stillSafe(sent.landing())) return;
     } catch (SQLException | RuntimeException ex) {
       plugin.getLogger().warning("Could not revalidate departure: " + ex.getMessage());
     }

@@ -18,7 +18,7 @@ final class ArrivalChunkLoads {
 
   static List<Position> missing(
       UUID world, int x, int z, int configuredRadius, BiPredicate<Integer, Integer> loaded) {
-    int margin = Math.clamp(configuredRadius, 1, 8) + 1;
+    int margin = Math.clamp(configuredRadius, 1, 8) + ArrivalSearch.EXIT_STEPS;
     List<Position> result = new ArrayList<>();
     for (int cx = (x - margin) >> 4; cx <= (x + margin) >> 4; cx++) {
       for (int cz = (z - margin) >> 4; cz <= (z + margin) >> 4; cz++) {

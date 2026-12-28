@@ -1,8 +1,12 @@
 # WayBridge release history
 
-[Current release · WayBridge 1.1.0](RELEASE-NOTES-1.1.0.md) · [Installation and updating](README.md#installation-and-updating)
+[Current release · WayBridge 1.1.1](RELEASE-NOTES-1.1.1.md) · [Installation and updating](README.md#installation-and-updating)
 
 The following notes describe earlier builds and their original requirements.
+
+## [WayBridge 1.1.0](RELEASE-NOTES-1.1.0.md)
+
+Paper 26.4.1 support, travel to saved destinations from 26.3, sign protection and recovery improvements.
 
 # WayBridge 1.0.12-dev.3
 

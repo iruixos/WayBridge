@@ -21,15 +21,15 @@
 
 Name a destination on one sign and put a shortcut to it anywhere else on the server. Connect a public market to every town, or invite a few friends to use a private route home. Right-click a Warp sign to travel, even between worlds.
 
-**WayBridge 1.1.0** runs on **Paper 26.4.1** with **Java 25**. Tested on build 88 beta. Players can use a vanilla **Minecraft Java Edition 26.4.1** client.
+**WayBridge 1.1.1** runs on **Paper 26.4.1** with **Java 25**. Tested on build 88 beta. Players can use a vanilla **Minecraft Java Edition 26.4.1** client.
 
-[Published downloads](https://github.com/iruixos/WayBridge/releases) · [Installation](#installation-and-updating) · [Your first route](#your-first-route) · [Commands](#commands) · [Release notes](RELEASE-NOTES-1.1.0.md)
+[Published downloads](https://github.com/iruixos/WayBridge/releases) · [Installation](#installation-and-updating) · [Your first route](#your-first-route) · [Commands](#commands) · [Release notes](RELEASE-NOTES-1.1.1.md)
 
 <img src="assets/section-divider.svg" alt="" width="100%" />
 
 ## Your first route
 
-1. At the destination, place a sign and fill in its front face using the WarpTarget column below. Leave room nearby for a two-by-two floor and two clear blocks of headroom.
+1. At the destination, place a sign and fill in its front face using the WarpTarget column below. Leave a dry, solid block nearby with two blocks of air above it and room to walk out. A one-block-wide hallway can work.
 2. At the departure point, place a second sign using the Warp column. You can connect more Warp signs to the same target.
 3. Right-click the Warp sign with your main hand. Stand still for the five-second countdown. Moving or taking damage cancels the trip by default.
 
@@ -71,8 +71,8 @@ When a target disappears, its departure signs keep the original identity and res
 ## Installation and updating
 
 1. Stop Paper. Back up every world and the entire `plugins/WayBridge/` folder together. Keep the old server and plugin versions with that backup.
-2. Put **`waybridge-1.1.0.jar`** in `plugins/`. Remove the previous WayBridge JAR. Keep `data.db`, `config.yml` and all backup and recovery folders in place.
-3. Start Paper 26.4.1 on Java 25. Check the console for `WayBridge v1.1.0` and the expected target and sign counts. Compare custom settings with the [default configuration](src/main/resources/config.yml).
+2. Put **`waybridge-1.1.1.jar`** in `plugins/`. Remove the previous WayBridge JAR. Keep `data.db`, `config.yml` and all backup and recovery folders in place.
+3. Start Paper 26.4.1 on Java 25. Check the console for `WayBridge v1.1.1` and the expected target and sign counts. Compare custom settings with the [default configuration](src/main/resources/config.yml).
 4. Test one public and one private route. For a 26.3 upgrade, include a destination in a different world that nobody has visited since the upgrade.
 
 A new installation creates its settings and SQLite database on startup. An unreadable configuration or inconsistent target access record stops activation. Preserve the files and check the console before restarting. To revert a world upgrade, restore the matching worlds, data, JARs and server from the same stopped-server backup.
@@ -81,7 +81,13 @@ A new installation creates its settings and SQLite database on startup. An unrea
 
 ### Safe arrival
 
-WayBridge searches near the sign, including below elevated targets. It checks a two-by-two standing area, collision shapes, liquids, contact hazards, player width at the world border and headroom. Nether targets and arrivals at or above Y 128 are blocked for everyone. Older targets there remain available for inspection.
+WayBridge searches near the sign, including below elevated targets. By default it looks up to five blocks horizontally and eight vertically.
+
+1. **A clear 1×1 spot comes first.** You need a full, dry block underfoot and two blocks of air. WayBridge checks all eight neighbours for hazards such as lava, fire and exposed drops. Solid walls can guard the sides of a narrow passage.
+2. **You need a way out.** The route must lead to two more walkable blocks. It can turn a corner and go up or down one block at a time with enough headroom. A diagonal gap or a single step out and back won’t count.
+3. **A 2×2 platform is the fallback.** If no 1×1 spot passes both checks anywhere in range, WayBridge tries the nearest platform that meets the original 2×2 rules. All four spaces need safe footing and headroom.
+
+WayBridge checks the chosen landing again before moving you. If the only exit from a 1×1 spot closes during the trip, travel stops without starting the cooldown. Both searches keep the player inside the world border. Nether targets and arrivals at or above Y 128 are blocked for everyone. Older targets there remain available for inspection.
 
 The plugin can upgrade already-saved chunks from 26.3 when Paper reports them as `OUTDATED`. It skips missing or partially generated chunks. If the route changes, access is revoked, terrain is unavailable or no safe landing remains, travel stops. The default cooldown is three seconds after a successful trip.
 
@@ -189,15 +195,15 @@ Use JDK 25 and Maven. The [POM](pom.xml) pins the Paper API to `26.4.1.build.88-
 
 ```bash
 mvn clean verify
-python3 tools/verify-release.py --tag release-1.1.0
+python3 tools/verify-release.py --tag release-1.1.1
 ```
 
 To prepare the release from a clean, committed `main` checkout, use Git and Python 3.10 or newer.
 
 ```bash
-python3 tools/verify-release.py --build --tag release-1.1.0
+python3 tools/verify-release.py --build --tag release-1.1.1
 ```
 
-This builds the exact Git archive and checks the proposed tag, metadata, Java target, resources and classes. It writes `target/waybridge-1.1.0.jar` and `target/waybridge-1.1.0-source.zip` and prints their SHA-256 checksums. An existing local tag must identify the same commit. Tagging and publication are separate steps.
+This builds the exact Git archive and checks the proposed tag, metadata, Java target, resources and classes. It writes `target/waybridge-1.1.1.jar` and `target/waybridge-1.1.1-source.zip` and prints their SHA-256 checksums. An existing local tag must identify the same commit. Tagging and publication are separate steps.
 
-[Release notes](RELEASE-NOTES-1.1.0.md) · [Earlier versions](RELEASE_NOTES.md) · [MIT licence](LICENSE)
+[Release notes](RELEASE-NOTES-1.1.1.md) · [Earlier versions](RELEASE_NOTES.md) · [MIT licence](LICENSE)

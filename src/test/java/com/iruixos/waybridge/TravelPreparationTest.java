@@ -28,6 +28,16 @@ public class TravelPreparationTest {
   }
 
   @Test
+  public void includesTheSecondExitStepBeyondTheSearchRadius() {
+    assertEquals(
+        List.of(new ArrivalChunkLoads.Position(world, 1, 0)),
+        ArrivalChunkLoads.missing(world, 9, 8, 5, (x, z) -> x == 0));
+    assertEquals(
+        List.of(new ArrivalChunkLoads.Position(world, -1, 0)),
+        ArrivalChunkLoads.missing(world, 6, 8, 5, (x, z) -> x == 0));
+  }
+
+  @Test
   public void departureSharesOutstandingReadsThenRetriesNewlyMissingChunks() {
     CompletableFuture<String> read = new CompletableFuture<>();
     var preparation = loads.load(List.of(first), pos -> read);
