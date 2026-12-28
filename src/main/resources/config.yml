@@ -4,6 +4,7 @@ max-name-length: 16
 teleport-cooldown-seconds: 3
 teleport:
   # Search in front of the WarpTarget with a clear view of the sign.
+  # A dry upright trapdoor directly covering the sign may stay in place.
   # Prefer a 1x1 spot with two blocks of air, safe surroundings and two steps out.
   # Dry slabs, dirt paths and farmland work at their actual surface height.
   # If no 1x1 spot qualifies, look for a safe, level 2x2 platform.

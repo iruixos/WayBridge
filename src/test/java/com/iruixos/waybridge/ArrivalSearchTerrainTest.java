@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
+import java.util.function.Predicate;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
@@ -17,6 +18,7 @@ import org.bukkit.WorldBorder;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.data.type.Slab;
+import org.bukkit.block.data.type.TrapDoor;
 import org.bukkit.block.data.type.WallSign;
 import org.bukkit.util.BoundingBox;
 import org.bukkit.util.RayTraceResult;
@@ -218,7 +220,7 @@ public final class ArrivalSearchTerrainTest {
       assertTrue(previous.location().getDirection().dot(face.getDirection()) < -.9);
       assertTrue(search.stillSafe(previous));
     }
-    terrain.occluded = true;
+    terrain.rayHits = List.of(terrain.block(0, 1, 1));
     assertFalse(search.stillSafe(previous));
     assertNull(search.find(sign, 3, 2));
   }
@@ -230,12 +232,69 @@ public final class ArrivalSearchTerrainTest {
     Location sign = new Location(terrain.world, 0, 1, 0);
     var landing = search.find(sign, 3, 2);
     assertEquals(PLATFORM, landing.footprint());
-    terrain.occluded = true;
+    terrain.rayHits = List.of(terrain.block(1, 1, 0));
     assertFalse(search.stillSafe(landing));
     assertNull(search.find(sign, 3, 2));
-    terrain.occluded = false;
+    terrain.rayHits = List.of();
     terrain.facing = BlockFace.WEST;
     assertNull(search.find(sign, 3, 2));
+  }
+
+  @Test
+  public void aCoveredWallSignUsesClearFloorFartherOutAndRechecksTheCover() {
+    floor(-3, 3);
+    terrain.put(0, 1, 0, OAK_WALL_SIGN);
+    terrain.put(1, 1, -1, STONE);
+    terrain.put(1, 1, 1, STONE);
+    terrain.put(1, 1, 0, SPRUCE_TRAPDOOR);
+    terrain.rayHits = List.of(terrain.block(1, 1, 0));
+    Location sign = new Location(terrain.world, 0, 1, 0);
+    var landing = search.find(sign, 3, 2);
+    assertEquals(SINGLE, landing.footprint());
+    assertEquals(2.5, landing.location().getX(), 0);
+    assertEquals(.5, landing.location().getZ(), 0);
+    assertTrue(search.stillSafe(landing));
+    terrain.put(1, 1, 0, STONE);
+    assertFalse(search.stillSafe(landing));
+    assertNull(search.find(sign, 3, 2));
+  }
+
+  @Test
+  public void onlyTheUprightDryPanelOverTheTextIsExemptFromTheSightCheck() {
+    var target = new ArrivalTarget(0, 1, 0, BlockFace.EAST, true);
+    var arrival = new Location(terrain.world, 3.5, 0, .5);
+    for (Block block :
+        List.of(terrain.block(2, 1, 0), terrain.block(1, 0, 0), terrain.block(1, 1, 1))) {
+      terrain.put(block.getX(), block.getY(), block.getZ(), SPRUCE_TRAPDOOR);
+      terrain.rayHits = List.of(block);
+      assertFalse(target.visible(arrival, NexoraGates.NONE));
+    }
+    terrain.put(1, 1, 0, SPRUCE_TRAPDOOR);
+    Block cover = terrain.block(1, 1, 0);
+    terrain.rayHits = List.of(cover);
+    terrain.hinge = BlockFace.WEST;
+    assertTrue(target.visible(arrival, NexoraGates.NONE));
+    terrain.hinge = BlockFace.NORTH;
+    assertFalse(target.visible(arrival, NexoraGates.NONE));
+    terrain.hinge = BlockFace.EAST;
+    terrain.upright = false;
+    assertFalse(target.visible(arrival, NexoraGates.NONE));
+    terrain.upright = true;
+    terrain.wet = true;
+    assertFalse(target.visible(arrival, NexoraGates.NONE));
+    terrain.wet = false;
+    terrain.rayHits = List.of(cover, terrain.block(0, 1, 1));
+    assertFalse("keep tracing after the cover", target.visible(arrival, NexoraGates.NONE));
+  }
+
+  @Test
+  public void theCoverCannotSupportThePlayerOrCountAsAnExit() {
+    passage(0);
+    terrain.put(0, -1, 0, SPRUCE_TRAPDOOR);
+    assertNull(find(1));
+    terrain.put(0, -1, 0, STONE);
+    terrain.put(1, 0, 0, SPRUCE_TRAPDOOR);
+    assertNull(find(1));
   }
 
   @Test
@@ -327,7 +386,10 @@ public final class ArrivalSearchTerrainTest {
     boolean eastLoaded = true;
     BlockFace facing = BlockFace.EAST;
     Slab.Type slab = Slab.Type.BOTTOM;
-    boolean occluded, missingCorner, wet;
+    boolean missingCorner, wet;
+    List<Block> rayHits = List.of();
+    BlockFace hinge = BlockFace.EAST;
+    boolean upright = true;
     int traces;
     final World world = stub(World.class, this::worldCall);
 
@@ -345,9 +407,14 @@ public final class ArrivalSearchTerrainTest {
                 && !(missingCorner && (int) args[0] == 1 && (int) args[1] == 0);
         case "rayTraceBlocks" -> {
           traces++;
-          yield occluded
-              ? new RayTraceResult(new Vector(1, 1, 0), block(1, 1, 0), BlockFace.WEST)
-              : null;
+          @SuppressWarnings("unchecked")
+          Predicate<Block> filter = args.length == 6 ? (Predicate<Block>) args[5] : null;
+          for (Block hit : rayHits) {
+            if (filter == null || filter.test(hit))
+              yield new RayTraceResult(
+                  new Vector(hit.getX(), hit.getY(), hit.getZ()), hit, BlockFace.WEST);
+          }
+          yield null;
         }
         case "getWorldBorder" ->
             stub(
@@ -377,6 +444,7 @@ public final class ArrivalSearchTerrainTest {
     private BoundingBox collision(Material type) {
       return switch (type) {
         case STONE, MAGMA_BLOCK -> new BoundingBox(0, 0, 0, 1, 1, 1);
+        case SPRUCE_TRAPDOOR -> new BoundingBox(0, 0, 0, 3.0 / 16, 1, 1);
         case DIRT_PATH, FARMLAND -> new BoundingBox(0, 0, 0, 1, 15.0 / 16, 1);
         case OAK_SLAB, STONE_BRICK_SLAB, DEEPSLATE_TILE_SLAB ->
             new BoundingBox(
@@ -403,6 +471,16 @@ public final class ArrivalSearchTerrainTest {
                 case "getType" -> type(x, y, z);
                 case "getBlockData" ->
                     switch (type(x, y, z)) {
+                      case SPRUCE_TRAPDOOR ->
+                          stub(
+                              TrapDoor.class,
+                              (m, a) ->
+                                  switch (m) {
+                                    case "isOpen" -> upright;
+                                    case "getFacing" -> hinge;
+                                    case "isWaterlogged" -> wet;
+                                    default -> throw new AssertionError(m);
+                                  });
                       case OAK_WALL_SIGN ->
                           stub(
                               WallSign.class,

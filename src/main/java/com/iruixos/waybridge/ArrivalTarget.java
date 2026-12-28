@@ -8,6 +8,7 @@ import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.data.type.HangingSign;
 import org.bukkit.block.data.type.Sign;
+import org.bukkit.block.data.type.TrapDoor;
 import org.bukkit.block.data.type.WallHangingSign;
 import org.bukkit.block.data.type.WallSign;
 import org.bukkit.util.BlockIterator;
@@ -59,7 +60,10 @@ record ArrivalTarget(int x, int y, int z, BlockFace facing, boolean wall) {
         if (!world.isChunkLoaded(cx, cz)) return false;
     Vector ray = direction(arrival);
     Location eyes = arrival.clone().add(0, 1.62, 0);
-    var hit = world.rayTraceBlocks(eyes, ray, ray.length(), FluidCollisionMode.NEVER, true);
+    // Filter only the sign cover. Paper still traces the whole ray for walls and other blockers.
+    var hit =
+        world.rayTraceBlocks(
+            eyes, ray, ray.length(), FluidCollisionMode.NEVER, true, block -> !isSignCover(block));
     if (hit != null && !isTarget(hit.getHitBlock())) return false;
     // A virtual gate has no collision box. Don't look through it to find a landing on its far side.
     if (gateInterior != NexoraGates.NONE) {
@@ -75,5 +79,17 @@ record ArrivalTarget(int x, int y, int z, BlockFace facing, boolean wall) {
 
   private boolean isTarget(Block block) {
     return block != null && block.getX() == x && block.getY() == y && block.getZ() == z;
+  }
+
+  // An open trapdoor stands upright. Only a dry panel parallel to the board in the very
+  // next cell can cover its text. Landing and walking checks still use its real collision shape.
+  private boolean isSignCover(Block block) {
+    if (block.getY() != y
+        || block.getX() != x + facing.getModX()
+        || block.getZ() != z + facing.getModZ()) return false;
+    return block.getBlockData() instanceof TrapDoor door
+        && door.isOpen()
+        && !door.isWaterlogged()
+        && (door.getFacing() == facing || door.getFacing() == facing.getOppositeFace());
   }
 }

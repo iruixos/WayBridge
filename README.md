@@ -83,13 +83,15 @@ A new installation creates its settings and SQLite database on startup. An unrea
 
 WayBridge starts directly in front of the WarpTarget and looks for a spot with a clear view of the sign. You arrive facing it. Both searches stay on the front side, including for hanging signs. A wall, glass or a solid gate frame can block the view. If the only safe floor is behind the sign or through a wall, the trip stops. The default search extends five blocks horizontally and eight vertically.
 
+**You can cover a WarpTarget with a trapdoor.** Place a dry trapdoor directly in front of the sign at the same height and fold it upright, parallel to the writing. Leave clear floor beyond it. WayBridge looks past that cover without moving it. Other obstructions still block the view, and the trapdoor takes up space when checking where you can stand and walk.
+
 1. **A clear 1×1 spot comes first.** You need dry footing and two blocks of air. WayBridge checks all eight neighbours for hazards such as lava, fire and exposed drops. Solid walls can guard the sides of a narrow passage.
 2. **You need a way out.** The route must lead to two more walkable blocks. It can turn a corner and go up or down one block at a time with enough headroom. A diagonal gap or a single step out and back won’t count.
 3. **A 2×2 platform is the fallback.** If no 1×1 spot passes those checks, WayBridge looks for a visible platform with four safe, level spaces and headroom.
 
 Full blocks, dirt paths, farmland and **every dry slab material** can support a landing or a walking step. That includes bottom, top and double slabs made from wood, stone bricks, deepslate and other materials. Your feet land on the actual surface. Waterlogged slabs, stairs and trapdoors do not qualify as floors.
 
-Look at a registered sign within six blocks and run `/waybridge inspect` to preview the landing coordinates and floor material. The preview uses terrain already loaded on the server. WayBridge checks the sign, view, floor and exit again during the teleport. If the destination becomes unsafe, travel stops without starting the cooldown.
+Look at a registered sign within six blocks and run `/waybridge inspect` to preview the landing coordinates and floor material. For a covered target, you can inspect a linked Warp sign. The preview uses terrain already loaded on the server. WayBridge checks the sign, view, floor and exit again during the teleport. If the destination becomes unsafe, travel stops without starting the cooldown.
 
 Both searches keep the player inside the world border. Nether targets and arrivals at or above Y 128 are blocked for everyone. Older targets there remain available for inspection.
 
