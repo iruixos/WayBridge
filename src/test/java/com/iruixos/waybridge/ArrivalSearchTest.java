@@ -18,7 +18,7 @@ public final class ArrivalSearchTest {
   }
 
   @Test
-  public void onlyFullHeightCollisionBoxesCoveringThePlayerQualify() {
+  public void genericFullSupportRequiresAFullHeightBoxCoveringThePlayer() {
     assertTrue(ArrivalSearch.fullSupport(new BoundingBox(0, 0, 0, 1, 1, 1)));
     assertFalse(ArrivalSearch.fullSupport(new BoundingBox(0, .5, 0, 1, 1, 1)));
     assertFalse(ArrivalSearch.fullSupport(new BoundingBox(0, 0, 0, 1, .5, 1)));

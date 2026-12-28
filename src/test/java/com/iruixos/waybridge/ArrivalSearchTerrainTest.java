@@ -16,7 +16,11 @@ import org.bukkit.World;
 import org.bukkit.WorldBorder;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
+import org.bukkit.block.data.type.Slab;
+import org.bukkit.block.data.type.WallSign;
 import org.bukkit.util.BoundingBox;
+import org.bukkit.util.RayTraceResult;
+import org.bukkit.util.Vector;
 import org.bukkit.util.VoxelShape;
 import org.junit.Test;
 
@@ -197,6 +201,121 @@ public final class ArrivalSearchTerrainTest {
     assertNull(search.find(sign, 1, 1));
   }
 
+  @Test
+  public void prefersTheVisibleFrontOfEachSignAndRechecksItsRotation() {
+    floor(-3, 3);
+    terrain.put(0, 1, 0, OAK_WALL_SIGN);
+    Location sign = new Location(terrain.world, 0, 1, 0);
+    ArrivalSearch.Landing previous = null;
+    for (BlockFace face :
+        List.of(BlockFace.EAST, BlockFace.NORTH, BlockFace.WEST, BlockFace.SOUTH)) {
+      terrain.facing = face;
+      if (previous != null) assertFalse(search.stillSafe(previous));
+      previous = search.find(sign, 3, 2);
+      assertEquals(SINGLE, previous.footprint());
+      assertEquals(face.getModX(), previous.location().getBlockX());
+      assertEquals(face.getModZ(), previous.location().getBlockZ());
+      assertTrue(previous.location().getDirection().dot(face.getDirection()) < -.9);
+      assertTrue(search.stillSafe(previous));
+    }
+    terrain.occluded = true;
+    assertFalse(search.stillSafe(previous));
+    assertNull(search.find(sign, 3, 2));
+  }
+
+  @Test
+  public void theFallbackCannotPutSomeoneThroughAWallOrBehindTheSign() {
+    floor(1, 2);
+    terrain.put(0, 1, 0, OAK_WALL_SIGN);
+    Location sign = new Location(terrain.world, 0, 1, 0);
+    var landing = search.find(sign, 3, 2);
+    assertEquals(PLATFORM, landing.footprint());
+    terrain.occluded = true;
+    assertFalse(search.stillSafe(landing));
+    assertNull(search.find(sign, 3, 2));
+    terrain.occluded = false;
+    terrain.facing = BlockFace.WEST;
+    assertNull(search.find(sign, 3, 2));
+  }
+
+  @Test
+  public void visibilityRequiresEveryChunkAtACornerBeforeTracing() {
+    var target = new ArrivalTarget(15, 1, 15, BlockFace.SOUTH_EAST, false);
+    var arrival = new Location(terrain.world, 16.5, 0, 16.5);
+    terrain.missingCorner = true;
+    assertFalse(target.visible(arrival, NexoraGates.NONE));
+    assertEquals(0, terrain.traces);
+    terrain.missingCorner = false;
+    assertTrue(target.visible(arrival, NexoraGates.NONE));
+    assertEquals(1, terrain.traces);
+    assertFalse(target.visible(new Location(terrain.world, 16.5, 0, 14.5), NexoraGates.NONE));
+    assertEquals(1, terrain.traces);
+  }
+
+  @Test
+  public void usesTheDrySupportSurfaceBelowZeroAndRechecksItsHeight() {
+    passage(0);
+    terrain.put(1, -1, 0, DIRT_PATH);
+    terrain.put(2, -1, 0, FARMLAND);
+    for (Material material : List.of(OAK_SLAB, STONE_BRICK_SLAB, DEEPSLATE_TILE_SLAB)) {
+      terrain.put(0, -1, 0, material);
+      for (Slab.Type half : Slab.Type.values()) {
+        terrain.slab = half;
+        var landing = find(1);
+        assertEquals(SINGLE, landing.footprint());
+        assertEquals(half == Slab.Type.BOTTOM ? -.5 : 0, landing.location().getY(), 0);
+        assertEquals(-1, ArrivalSearch.floorY(landing.location()));
+        assertTrue(search.stillSafe(landing));
+        terrain.slab = half == Slab.Type.BOTTOM ? Slab.Type.TOP : Slab.Type.BOTTOM;
+        assertFalse(search.stillSafe(landing));
+        terrain.wet = true;
+        assertNull(find(1));
+        terrain.wet = false;
+      }
+    }
+    for (Material floor : List.of(DIRT_PATH, FARMLAND)) {
+      terrain.put(0, -1, 0, floor);
+      var landing = find(1);
+      assertEquals(-1.0 / 16, landing.location().getY(), 0);
+      assertTrue(search.stillSafe(landing));
+      terrain.put(0, -1, 0, STONE);
+      assertFalse(search.stillSafe(landing));
+    }
+  }
+
+  @Test
+  public void mixedSurfacesDoNotAllowAOneAndAHalfBlockStepOrUnevenPlatform() {
+    passage(0);
+    terrain.put(0, -1, 0, DEEPSLATE_TILE_SLAB);
+    open(1, 1, 0);
+    assertNull(find(1));
+    terrain.put(1, 0, 0, OAK_SLAB);
+    assertEquals(SINGLE, find(1).footprint());
+    terrain.blocks.clear();
+    for (int x = 0; x <= 1; x++)
+      for (int z = 0; z <= 1; z++) terrain.put(x, -1, z, STONE_BRICK_SLAB);
+    var platform = find(1);
+    assertEquals(PLATFORM, platform.footprint());
+    assertTrue(search.stillSafe(platform));
+    terrain.put(1, -1, 1, DIRT_PATH);
+    assertFalse(search.stillSafe(platform));
+    assertNull(find(1));
+  }
+
+  @Test
+  public void virtualGateCellsAreNeitherLandingsNorWalkingSteps() {
+    passage(0);
+    var landing = find(1);
+    for (int x : new int[] {0, 1, 2}) {
+      for (int height : new int[] {0, 1}) {
+        ArrivalSearch withGate =
+            new ArrivalSearch(b -> b.getX() == x && b.getY() == height && b.getZ() == 0);
+        assertFalse(withGate.stillSafe(landing));
+        assertNull(withGate.find(new Location(terrain.world, 0, 0, 0), 1, 1));
+      }
+    }
+  }
+
   // Minimal, fail-fast block grid. Exercise the actual search and revalidation
   // without loading Paper's material registry or running a server in Maven.
   private static final class Terrain {
@@ -206,6 +325,10 @@ public final class ArrivalSearchTerrainTest {
     int minHeight = -64, maxHeight = 320;
     double limit = 100;
     boolean eastLoaded = true;
+    BlockFace facing = BlockFace.EAST;
+    Slab.Type slab = Slab.Type.BOTTOM;
+    boolean occluded, missingCorner, wet;
+    int traces;
     final World world = stub(World.class, this::worldCall);
 
     void put(int x, int y, int z, Material type) {
@@ -217,7 +340,15 @@ public final class ArrivalSearchTerrainTest {
         case "getEnvironment" -> World.Environment.NORMAL;
         case "getMinHeight" -> minHeight;
         case "getMaxHeight" -> maxHeight;
-        case "isChunkLoaded" -> eastLoaded || (int) args[0] < 1;
+        case "isChunkLoaded" ->
+            (eastLoaded || (int) args[0] < 1)
+                && !(missingCorner && (int) args[0] == 1 && (int) args[1] == 0);
+        case "rayTraceBlocks" -> {
+          traces++;
+          yield occluded
+              ? new RayTraceResult(new Vector(1, 1, 0), block(1, 1, 0), BlockFace.WEST)
+              : null;
+        }
         case "getWorldBorder" ->
             stub(
                 WorldBorder.class,
@@ -243,6 +374,17 @@ public final class ArrivalSearchTerrainTest {
       return blocks.getOrDefault(new Cell(x, y, z), AIR);
     }
 
+    private BoundingBox collision(Material type) {
+      return switch (type) {
+        case STONE, MAGMA_BLOCK -> new BoundingBox(0, 0, 0, 1, 1, 1);
+        case DIRT_PATH, FARMLAND -> new BoundingBox(0, 0, 0, 1, 15.0 / 16, 1);
+        case OAK_SLAB, STONE_BRICK_SLAB, DEEPSLATE_TILE_SLAB ->
+            new BoundingBox(
+                0, slab == Slab.Type.TOP ? .5 : 0, 0, 1, slab == Slab.Type.BOTTOM ? .5 : 1, 1);
+        default -> null;
+      };
+    }
+
     private Block block(int x, int y, int z) {
       return stub(
           Block.class,
@@ -259,9 +401,30 @@ public final class ArrivalSearchTerrainTest {
                       x + n * face.getModX(), y + n * face.getModY(), z + n * face.getModZ());
                 }
                 case "getType" -> type(x, y, z);
-                case "getBlockData" -> null;
-                case "isSolid" -> type(x, y, z) == STONE || type(x, y, z) == MAGMA_BLOCK;
-                case "isPassable" -> type(x, y, z) != STONE;
+                case "getBlockData" ->
+                    switch (type(x, y, z)) {
+                      case OAK_WALL_SIGN ->
+                          stub(
+                              WallSign.class,
+                              (m, a) ->
+                                  switch (m) {
+                                    case "getFacing" -> facing;
+                                    case "isWaterlogged" -> false;
+                                    default -> throw new AssertionError(m);
+                                  });
+                      case OAK_SLAB, STONE_BRICK_SLAB, DEEPSLATE_TILE_SLAB ->
+                          stub(
+                              Slab.class,
+                              (m, a) ->
+                                  switch (m) {
+                                    case "getType" -> slab;
+                                    case "isWaterlogged" -> wet;
+                                    default -> throw new AssertionError(m);
+                                  });
+                      default -> null;
+                    };
+                case "isSolid" -> collision(type(x, y, z)) != null;
+                case "isPassable" -> collision(type(x, y, z)) == null;
                 case "isEmpty" -> type(x, y, z) == AIR;
                 case "isLiquid" -> type(x, y, z) == WATER || type(x, y, z) == LAVA;
                 case "getCollisionShape" ->
@@ -269,9 +432,8 @@ public final class ArrivalSearchTerrainTest {
                         VoxelShape.class,
                         (m, ignored) -> {
                           if (!m.equals("getBoundingBoxes")) throw new AssertionError(m);
-                          return type(x, y, z) == STONE
-                              ? List.of(new BoundingBox(0, 0, 0, 1, 1, 1))
-                              : List.of();
+                          BoundingBox box = collision(type(x, y, z));
+                          return box == null ? List.of() : List.of(box);
                         });
                 default -> throw new AssertionError(method);
               });

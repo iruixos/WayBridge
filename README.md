@@ -29,7 +29,7 @@ Name a destination on one sign and put a shortcut to it anywhere else on the ser
 
 ## Your first route
 
-1. At the destination, place a sign and fill in its front face using the WarpTarget column below. Leave a dry, solid block nearby with two blocks of air above it and room to walk out. A one-block-wide hallway can work.
+1. At the destination, face the sign towards the landing area and fill in its front using the WarpTarget column below. Leave a dry floor in front with two blocks of air above it and room to walk out. A one-block-wide hallway can work.
 2. At the departure point, place a second sign using the Warp column. You can connect more Warp signs to the same target.
 3. Right-click the Warp sign with your main hand. Stand still for the five-second countdown. Moving or taking damage cancels the trip by default.
 
@@ -81,13 +81,17 @@ A new installation creates its settings and SQLite database on startup. An unrea
 
 ### Safe arrival
 
-WayBridge searches near the sign, including below elevated targets. By default it looks up to five blocks horizontally and eight vertically.
+WayBridge starts directly in front of the WarpTarget and looks for a spot with a clear view of the sign. You arrive facing it. Both searches stay on the front side, including for hanging signs. A wall, glass or a solid gate frame can block the view. If the only safe floor is behind the sign or through a wall, the trip stops. The default search extends five blocks horizontally and eight vertically.
 
-1. **A clear 1×1 spot comes first.** You need a full, dry block underfoot and two blocks of air. WayBridge checks all eight neighbours for hazards such as lava, fire and exposed drops. Solid walls can guard the sides of a narrow passage.
+1. **A clear 1×1 spot comes first.** You need dry footing and two blocks of air. WayBridge checks all eight neighbours for hazards such as lava, fire and exposed drops. Solid walls can guard the sides of a narrow passage.
 2. **You need a way out.** The route must lead to two more walkable blocks. It can turn a corner and go up or down one block at a time with enough headroom. A diagonal gap or a single step out and back won’t count.
-3. **A 2×2 platform is the fallback.** If no 1×1 spot passes both checks anywhere in range, WayBridge tries the nearest platform that meets the original 2×2 rules. All four spaces need safe footing and headroom.
+3. **A 2×2 platform is the fallback.** If no 1×1 spot passes those checks, WayBridge looks for a visible platform with four safe, level spaces and headroom.
 
-WayBridge checks the chosen landing again before moving you. If the only exit from a 1×1 spot closes during the trip, travel stops without starting the cooldown. Both searches keep the player inside the world border. Nether targets and arrivals at or above Y 128 are blocked for everyone. Older targets there remain available for inspection.
+Full blocks, dirt paths, farmland and **every dry slab material** can support a landing or a walking step. That includes bottom, top and double slabs made from wood, stone bricks, deepslate and other materials. Your feet land on the actual surface. Waterlogged slabs, stairs and trapdoors do not qualify as floors.
+
+Look at a registered sign within six blocks and run `/waybridge inspect` to preview the landing coordinates and floor material. The preview uses terrain already loaded on the server. WayBridge checks the sign, view, floor and exit again during the teleport. If the destination becomes unsafe, travel stops without starting the cooldown.
+
+Both searches keep the player inside the world border. Nether targets and arrivals at or above Y 128 are blocked for everyone. Older targets there remain available for inspection.
 
 The plugin can upgrade already-saved chunks from 26.3 when Paper reports them as `OUTDATED`. It skips missing or partially generated chunks. If the route changes, access is revoked, terrain is unavailable or no safe landing remains, travel stops. The default cooldown is three seconds after a successful trip.
 
@@ -99,7 +103,7 @@ The plugin can upgrade already-saved chunks from 26.3 when Paper reports them as
 | --- | --- |
 | `/waybridge` or `/waybridge help [page]` | Open the two-page in-game guide. |
 | `/waybridge list` | Show all targets and coordinates, including private ones. |
-| `/waybridge inspect` | Look at a sign within six blocks to check its registration, link and access. Authorized players can check landing space in loaded chunks. |
+| `/waybridge inspect` | Look at a sign within six blocks to check its registration, link and access. Players with travel access can preview the landing coordinates and floor in loaded chunks. |
 | `/waybridge private` or `/waybridge public` | Left-click a target to change access. |
 | `/waybridge invite <target> <player>` | Grant private access. |
 | `/waybridge uninvite <target> <player>` | Revoke access. |
@@ -177,6 +181,8 @@ A restart can resume a journalled import or confirmed rollback. Use `/waybridge 
 ## Integrations
 
 WayBridge runs on its own. With WorldGuard installed, a failed build check prevents the change. Mark & Mantle can protect infrastructure, and VanillaPlusSuite can check registrations before opening an editor. Superintendent can prepare saved chunks during the last second of a countdown. Ordinary departure still works if preparation is unavailable or declined.
+
+When Nexora provides gate checks, WayBridge avoids landing inside or looking through active gates. A gate opening also cannot count as a step along the way out.
 
 Call the following methods on the enabled plugin instance on the primary server thread.
 

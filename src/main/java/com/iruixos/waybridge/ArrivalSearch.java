@@ -4,13 +4,15 @@ import static com.iruixos.waybridge.WayBridge.netherRoof;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.function.Predicate;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
-import org.bukkit.block.data.type.WallSign;
+import org.bukkit.block.data.type.Slab;
 import org.bukkit.util.BoundingBox;
 
 /** Main-thread arrival search, restricted to the terrain already in memory. */
@@ -32,7 +34,20 @@ final class ArrivalSearch {
   }
 
   // A later terrain change must not silently relax a single landing to the fallback rules.
-  record Landing(Location location, Footprint footprint) {}
+  record Landing(Location location, Footprint footprint, ArrivalTarget target) {}
+
+  // The first clear cell above a bottom slab or path has a higher Y than the player's feet.
+  private record Standing(Block space, double y) {}
+
+  private final Predicate<Block> gateInterior;
+
+  ArrivalSearch(Predicate<Block> gateInterior) {
+    this.gateInterior = gateInterior;
+  }
+
+  ArrivalSearch() {
+    this(NexoraGates.NONE);
+  }
 
   // Paper 26.4.1 floors the coordinates passed to WorldBorder.isInside. Compare
   // the player's four actual edges against one border snapshot per search.
@@ -58,28 +73,34 @@ final class ArrivalSearch {
   // Candidate chunks are loaded asynchronously before this method is called; this method
   // never synchronously loads a chunk while checking blocks or hazards.
   private record Offset(int dx, int dy, int dz) {
-    int distance() {
-      return 5 * (dx * dx + dz * dz) + dy * dy;
+    int distance(BlockFace front) {
+      // Prefer the centre line to the sides, especially for diagonal standing signs.
+      int lateral = dx * front.getModZ() - dz * front.getModX();
+      return 5 * (dx * dx + dz * dz) + dy * dy + 8 * lateral * lateral;
     }
   }
 
   private int cachedHorizontal = -1, cachedVertical = -1;
-  private List<Offset> offsets = List.of();
+  private final EnumMap<BlockFace, List<Offset>> offsets = new EnumMap<>(BlockFace.class);
 
-  private List<Offset> arrivalOffsets(int h, int v) {
+  private List<Offset> arrivalOffsets(int h, int v, BlockFace front) {
     if (h != cachedHorizontal || v != cachedVertical) {
-      List<Offset> values = new ArrayList<>();
-      for (int x = -h; x <= h; x++)
-        for (int z = -h; z <= h; z++)
-          if (x * x + z * z <= h * h) {
-            for (int y = -v; y <= v; y++) values.add(new Offset(x, y, z));
-          }
-      values.sort(Comparator.comparingInt(Offset::distance));
-      offsets = List.copyOf(values);
+      offsets.clear();
       cachedHorizontal = h;
       cachedVertical = v;
     }
-    return offsets;
+    var cached = offsets.get(front);
+    if (cached != null) return cached;
+    List<Offset> values = new ArrayList<>();
+    for (int x = -h; x <= h; x++)
+      for (int z = -h; z <= h; z++)
+        if (x * x + z * z <= h * h && ArrivalTarget.inFront(front, x, z)) {
+          for (int y = -v; y <= v; y++) values.add(new Offset(x, y, z));
+        }
+    values.sort(Comparator.comparingInt(o -> o.distance(front)));
+    var result = List.copyOf(values);
+    offsets.put(front, result);
+    return result;
   }
 
   Landing find(Location signLoc, int horizontal, int vertical) {
@@ -91,12 +112,11 @@ final class ArrivalSearch {
     Border border = Border.snapshot(world);
     int min = world.getMinHeight() + 1;
     int max = Math.min(world.getMaxHeight() - 2, netherRoof(world, 128) ? 127 : Integer.MAX_VALUE);
-    int sx = signLoc.getBlockX(), sy = signLoc.getBlockY(), sz = signLoc.getBlockZ();
-    // Offsets are already nearest first. Remember only the first valid platform
-    // so a farther protected column wins without scanning the terrain twice.
-    Offset fallback = null;
-    for (Offset offset : arrivalOffsets(horizontal, vertical)) {
-      int x = sx + offset.dx(), y = sy + offset.dy(), z = sz + offset.dz();
+    ArrivalTarget target = ArrivalTarget.at(signLoc.getBlock());
+    // Remember the first visible platform while checking the remaining protected columns.
+    Landing fallback = null;
+    for (Offset offset : arrivalOffsets(horizontal, vertical, target.facing())) {
+      int x = target.x() + offset.dx(), y = target.y() + offset.dy(), z = target.z() + offset.dz();
       if (y < min || y > max || !border.contains(x, z)) continue;
       if (!world.isChunkLoaded(x >> 4, z >> 4)) continue;
       // Most cells in the vertical search are air. Avoid materialising Block
@@ -105,52 +125,53 @@ final class ArrivalSearch {
       if (isAir(floor) || floor == Material.WATER || floor == Material.LAVA) continue;
       // Once a platform is saved, only an air column can improve on it.
       if (fallback != null && !isAir(world.getType(x, y, z))) continue;
-      Block feet = world.getBlockAt(x, y, z);
-      if (!safeColumn(feet)) continue;
-      if (safeSingle(feet, border)) return landing(signLoc, offset, Footprint.SINGLE);
-      if (fallback == null && stableLandingArea(feet, border)) fallback = offset;
+      Standing spot = standing(world.getBlockAt(x, y, z));
+      if (spot == null) continue;
+      Location arrival = new Location(world, x + .5, spot.y(), z + .5);
+      if (!target.visible(arrival, gateInterior)) continue;
+      if (safeSingle(spot, border)) return landing(arrival, target, Footprint.SINGLE);
+      if (fallback == null && stableLandingArea(spot, border))
+        fallback = landing(arrival, target, Footprint.PLATFORM);
     }
-    return fallback == null ? null : landing(signLoc, fallback, Footprint.PLATFORM);
+    return fallback;
   }
 
-  private Landing landing(Location sign, Offset offset, Footprint footprint) {
-    Location arrival =
-        new Location(
-            sign.getWorld(),
-            sign.getBlockX() + offset.dx() + 0.5,
-            sign.getBlockY() + offset.dy(),
-            sign.getBlockZ() + offset.dz() + 0.5);
-    orientTowardSign(arrival, sign);
-    return new Landing(arrival, footprint);
+  private Landing landing(Location arrival, ArrivalTarget target, Footprint footprint) {
+    var direction = target.direction(arrival);
+    if (direction.lengthSquared() > 0.0001) arrival.setDirection(direction);
+    return new Landing(arrival, footprint, target);
   }
 
   // Only the player's column needs headroom. A solid wall can guard a drop
   // beside a narrow passage. A sign or other thin decoration cannot.
-  private boolean safeSingle(Block feet, Border border) {
+  private boolean safeSingle(Standing spot, Border border) {
+    Block feet = spot.space();
     Block head = feet.getRelative(BlockFace.UP);
     if (!feet.isEmpty() || !head.isEmpty()) return false;
     if (head.getY() + 1 < feet.getWorld().getMaxHeight()
         && hazardous(head.getRelative(BlockFace.UP))) return false;
     for (BlockFace face : NEIGHBOURS)
-      if (!safeNeighbour(feet.getRelative(face), border)) return false;
-    return hasExit(feet, border);
+      if (!safeNeighbour(feet.getRelative(face), spot.y(), border)) return false;
+    return hasExit(spot, border);
   }
 
-  private boolean safeNeighbour(Block side, Border border) {
+  private boolean safeNeighbour(Block side, double y, Border border) {
     if (!inside(side, border) || hazardous(side) || hazardous(side.getRelative(BlockFace.UP)))
       return false;
     Block floor = side.getRelative(BlockFace.DOWN);
     if (hazardous(floor)) return false;
-    if (fullBlock(floor) || fullBlock(side)) return true;
+    if (supportHeight(floor) > 0 || supportHeight(side) > 0) return true;
     // A one-block step down is safe only with a real, dry floor below it.
-    return floor.getY() > floor.getWorld().getMinHeight() && safeColumn(floor);
+    if (floor.getY() <= floor.getWorld().getMinHeight()) return false;
+    Standing below = standing(floor);
+    return below != null && y - below.y() <= 1;
   }
 
   // Two face-connected steps can turn a corner, but cannot double back or
   // squeeze through diagonal gaps. There are at most four first and twelve second steps.
-  private boolean hasExit(Block feet, Border border) {
+  private boolean hasExit(Standing feet, Border border) {
     for (BlockFace direction : CARDINALS) {
-      Block first = step(feet, direction, border);
+      Standing first = step(feet, direction, border);
       if (first == null) continue;
       for (BlockFace next : CARDINALS) {
         if (next != direction.getOppositeFace() && step(first, next, border) != null) return true;
@@ -159,22 +180,24 @@ final class ArrivalSearch {
     return false;
   }
 
-  private Block step(Block from, BlockFace direction, Border border) {
+  private Standing step(Standing source, BlockFace direction, Border border) {
+    Block from = source.space();
     Block side = from.getRelative(direction);
     if (!inside(side, border)) return null;
-    if (safeColumn(side)) return side;
+    Standing level = standing(side);
+    if (level != null) return level;
     // Moving between levels also needs clearance above the lower column.
     World world = from.getWorld();
     int y = from.getY();
     if (y + 2 < world.getMaxHeight()
         && !netherRoof(world, y + 1)
         && from.getRelative(BlockFace.UP, 2).isEmpty()) {
-      Block up = side.getRelative(BlockFace.UP);
-      if (safeColumn(up)) return up;
+      Standing up = standing(side.getRelative(BlockFace.UP));
+      if (up != null && up.y() - source.y() <= 1) return up;
     }
     if (y > world.getMinHeight() + 1 && side.getRelative(BlockFace.UP).isEmpty()) {
-      Block down = side.getRelative(BlockFace.DOWN);
-      if (safeColumn(down)) return down;
+      Standing down = standing(side.getRelative(BlockFace.DOWN));
+      if (down != null && source.y() - down.y() <= 1) return down;
     }
     return null;
   }
@@ -203,13 +226,14 @@ final class ArrivalSearch {
   }
 
   // Preserve the original 2x2 test, including contact hazards on all four sides.
-  private boolean stableLandingArea(Block feet, Border border) {
+  private boolean stableLandingArea(Standing spot, Border border) {
+    Block feet = spot.space();
     int safeSides = 0;
     for (int i = 0; i < CARDINALS.length; i++) {
       Block side = feet.getRelative(CARDINALS[i]);
       if (!loaded(side) || hazardous(side) || hazardous(side.getRelative(BlockFace.UP)))
         return false;
-      if (border.contains(side.getX(), side.getZ()) && safeColumn(side)) safeSides |= (1 << i);
+      if (border.contains(side.getX(), side.getZ()) && sameLevel(side, spot)) safeSides |= (1 << i);
     }
     // Two adjacent safe neighbors guarantee at least an L-shaped footprint;
     // a narrow one-block-wide ledge cannot qualify. Also require the diagonal
@@ -218,19 +242,24 @@ final class ArrivalSearch {
       int next = (i + 1) % 4;
       if ((safeSides & (1 << i)) == 0 || (safeSides & (1 << next)) == 0) continue;
       Block diagonal = feet.getRelative(CARDINALS[i]).getRelative(CARDINALS[next]);
-      if (inside(diagonal, border) && safeColumn(diagonal)) return true;
+      if (inside(diagonal, border) && sameLevel(diagonal, spot)) return true;
     }
     return false;
   }
 
-  private boolean safeColumn(Block feet) {
+  private boolean sameLevel(Block space, Standing centre) {
+    Standing other = standing(space);
+    return other != null && other.y() == centre.y();
+  }
+
+  private Standing standing(Block feet) {
     Block ground = feet.getRelative(BlockFace.DOWN);
-    return ground.isSolid()
-        && clear(feet)
-        && clear(feet.getRelative(BlockFace.UP))
-        && !hazardous(ground)
-        && continuousSupport(ground)
-        && !hangingSignBelow(ground);
+    if (!ground.isSolid() || !clear(feet)) return null;
+    Block head = feet.getRelative(BlockFace.UP);
+    if (!clear(head) || hazardous(ground) || hangingSignBelow(ground)) return null;
+    double height = supportHeight(ground);
+    if (height == 0 || gateInterior.test(feet) || gateInterior.test(head)) return null;
+    return new Standing(feet, ground.getY() + height);
   }
 
   private boolean clear(Block block) {
@@ -241,15 +270,22 @@ final class ArrivalSearch {
             && block.getCollisionShape().getBoundingBoxes().isEmpty());
   }
 
-  private boolean fullBlock(Block block) {
-    return block.isSolid() && continuousSupport(block);
-  }
-
-  private boolean continuousSupport(Block block) {
-    // Require a continuous, full-height supporting surface. A collision shape made
-    // from multiple partial boxes (stairs etc.) is not reliable standing ground.
+  // Only named, flat partial floors may relax the full-height rule. Stairs,
+  // trapdoors and other irregular surfaces still cannot support a landing.
+  private double supportHeight(Block block) {
+    if (!block.isSolid()) return 0;
     var shapes = block.getCollisionShape().getBoundingBoxes();
-    return shapes.size() == 1 && fullSupport(shapes.iterator().next());
+    if (shapes.size() != 1) return 0;
+    BoundingBox bounds = shapes.iterator().next();
+    if (fullSupport(bounds)) return 1;
+    if (bounds.getMinX() != 0
+        || bounds.getMaxX() != 1
+        || bounds.getMinZ() != 0
+        || bounds.getMaxZ() != 1) return 0;
+    if (block.getType() == Material.DIRT_PATH
+        || block.getType() == Material.FARMLAND
+        || block.getBlockData() instanceof Slab) return bounds.getMaxY();
+    return 0;
   }
 
   // Collision boxes are block-local, including at negative world coordinates.
@@ -263,23 +299,32 @@ final class ArrivalSearch {
         && bounds.getMaxZ() >= 0.80 - epsilon;
   }
 
+  // Works for integer and fractional surfaces, including below Y zero.
+  static int floorY(Location arrival) {
+    return (int) Math.ceil(arrival.getY()) - 1;
+  }
+
   boolean stillSafe(Landing landing) {
     if (landing == null) return false;
     Location arrival = landing.location();
     World world = arrival.getWorld();
-    int y = arrival.getBlockY();
+    // A bottom slab, path or farmland shares its block cell with the player's feet.
+    int y = floorY(arrival) + 1;
     if (world == null
         || y <= world.getMinHeight()
         || y >= world.getMaxHeight() - 1
-        || netherRoof(world, y)) return false;
+        || netherRoof(world, y)
+        || !landing.target().unchanged(world)) return false;
     int x = arrival.getBlockX(), z = arrival.getBlockZ();
     Border border = Border.snapshot(world);
     if (!border.contains(x, z) || !world.isChunkLoaded(x >> 4, z >> 4)) return false;
-    Block feet = world.getBlockAt(x, y, z);
-    if (!safeColumn(feet)) return false;
+    Standing spot = standing(world.getBlockAt(x, y, z));
+    if (spot == null
+        || spot.y() != arrival.getY()
+        || !landing.target().visible(arrival, gateInterior)) return false;
     return switch (landing.footprint()) {
-      case SINGLE -> safeSingle(feet, border);
-      case PLATFORM -> stableLandingArea(feet, border);
+      case SINGLE -> safeSingle(spot, border);
+      case PLATFORM -> stableLandingArea(spot, border);
     };
   }
 
@@ -317,19 +362,5 @@ final class ArrivalSearch {
         yield name.endsWith("_FENCE") || name.endsWith("_WALL") || name.endsWith("_FENCE_GATE");
       }
     };
-  }
-
-  // Location#setDirection expects a direction from the camera (eyes), not the feet.
-  // Aim at the visible face of a wall sign rather than the centre of its supporting block.
-  private void orientTowardSign(Location arrival, Location signLocation) {
-    org.bukkit.util.Vector focus =
-        signLocation.toVector().add(new org.bukkit.util.Vector(0.5, 0.5, 0.5));
-    if (signLocation.getBlock().getBlockData() instanceof WallSign wall) {
-      BlockFace face = wall.getFacing();
-      focus.add(new org.bukkit.util.Vector(face.getModX() * 0.45, 0, face.getModZ() * 0.45));
-    }
-    org.bukkit.util.Vector eyes = arrival.toVector().add(new org.bukkit.util.Vector(0, 1.62, 0));
-    org.bukkit.util.Vector direction = focus.subtract(eyes);
-    if (direction.lengthSquared() > 0.0001) arrival.setDirection(direction);
   }
 }

@@ -5,7 +5,7 @@ api-version: '26.4.1'
 author: iruixos
 website: https://iruixos.com/#plugins/waybridge
 description: Protected sign-based travel with persistent targets and links.
-softdepend: [WorldGuard, MarkAndMantle, Superintendent]
+softdepend: [WorldGuard, MarkAndMantle, Superintendent, Nexora]
 commands:
   waybridge:
     description: WayBridge information and administration

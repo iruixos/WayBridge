@@ -38,6 +38,7 @@ final class WarpTravel implements Listener {
     this.store = store;
     this.reconciliation = reconciliation;
     this.travelChunks = new TravelChunks(plugin);
+    this.search = new ArrivalSearch(NexoraGates.bind(plugin));
   }
 
   private final TravelChunks travelChunks;
@@ -99,7 +100,7 @@ final class WarpTravel implements Listener {
         Math.max(0L, plugin.getConfig().getLong("teleport-cooldown-seconds", 3)));
   }
 
-  private final ArrivalSearch search = new ArrivalSearch();
+  private final ArrivalSearch search;
 
   Location safeArrival(Location sign) {
     var landing = findLanding(sign);
@@ -437,7 +438,7 @@ final class WarpTravel implements Listener {
         return;
       }
       if (!search.stillSafe(landing)) {
-        failTeleport(player, token, "§cNo safe arrival location was found near this WarpTarget.");
+        failTeleport(player, token, "§cNo safe landing was found in front of this WarpTarget.");
         plugin.effect(player.getLocation(), "failure");
         return;
       }

@@ -67,7 +67,8 @@ final class WayBridgeCommands implements CommandExecutor {
               sender.sendMessage(
                   plugin.loadSettings()
                       ? "§aWayBridge configuration reloaded."
-                      : "§cInvalid config.yml. Previous settings are still active. See the console.");
+                      : "§cInvalid config.yml. Previous settings are still active. See the"
+                            + " console.");
         }
       }
       default -> sender.sendMessage("§cUnknown WayBridge command. Use /waybridge help.");
@@ -120,7 +121,8 @@ final class WayBridgeCommands implements CommandExecutor {
         Component.text("[WayBridge]: ", NamedTextColor.AQUA)
             .append(
                 Component.text(
-                    "Left-click an orphaned Warp sign within 30 seconds to relink it to the current WarpTarget.",
+                    "Left-click an orphaned Warp sign within 30 seconds to relink it to the current"
+                        + " WarpTarget.",
                     NamedTextColor.WHITE)));
   }
 
@@ -261,13 +263,22 @@ final class WayBridgeCommands implements CommandExecutor {
       p.sendMessage("§7Physical destination: §f" + status.name().toLowerCase(Locale.ROOT));
       if (status == SignReconciliationService.Condition.VALID) {
         Location landing = plugin.safeArrival(target.location());
-        p.sendMessage(
-            "§7Landing in loaded chunks: §f" + (landing == null ? "none found" : "available"));
+        p.sendMessage("§7Landing in loaded chunks: §f" + describeLanding(landing));
       } else p.sendMessage("§7Landing: §fnot checked");
     } catch (SQLException ex) {
       plugin.error(ex);
       p.sendMessage("§cUnable to inspect this sign.");
     }
+  }
+
+  private static String describeLanding(Location landing) {
+    if (landing == null) return "no safe spot in front of the sign";
+    var floor =
+        landing
+            .getWorld()
+            .getType(landing.getBlockX(), ArrivalSearch.floorY(landing), landing.getBlockZ());
+    String material = floor.name().toLowerCase(Locale.ROOT).replace('_', ' ');
+    return landing.getX() + ", " + landing.getY() + ", " + landing.getZ() + " §7(" + material + ")";
   }
 
   void select(PlayerInteractEvent event, Block clicked) {
@@ -308,7 +319,8 @@ final class WayBridgeCommands implements CommandExecutor {
             && !target.owner().equals(p.getUniqueId())
             && !plugin.admin(p)) {
           p.sendMessage(
-              "§cOnly the Warp sign owner, WarpTarget owner, or an administrator can relink this sign.");
+              "§cOnly the Warp sign owner, WarpTarget owner, or an administrator can relink this"
+                  + " sign.");
           return;
         }
         if (!store.allowed(target, p.getUniqueId()) && !plugin.admin(p)) {
@@ -475,7 +487,8 @@ final class WayBridgeCommands implements CommandExecutor {
             || System.currentTimeMillis() > pending.expiresAt()) {
           reservationMessage(
               sender,
-              "Confirmation missing, expired, or invalid. Run /waybridge reservation clear <name> again.");
+              "Confirmation missing, expired, or invalid. Run /waybridge reservation clear <name>"
+                  + " again.");
           return;
         }
         if (store.target(pending.name()) != null) {
