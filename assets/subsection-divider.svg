@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="24" viewBox="0 0 1600 24">
+  <title>WayBridge — two-way route</title>
+  <defs>
+    <linearGradient id="warp">
+      <stop stop-color="#00a89a" stop-opacity="0"/>
+      <stop offset=".45" stop-color="#00b5ba"/>
+      <stop offset=".55" stop-color="#c647ea"/>
+      <stop offset="1" stop-color="#935bda" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#warp)" d="M0 12 697 10H736L745 15H765V19H744L735 14H697ZM1600 12 903 14H864L855 9H835V5H856L865 10H903ZM789 1H795L787 9H813L805 1H811L822 12 811 23H805L813 15H787L795 23H789L778 12Z"/>
+  <path fill="#00aeb4" d="M752 4H759V11H752Z"/>
+  <path fill="#b349e1" d="M841 13H848V20H841Z"/>
+</svg>

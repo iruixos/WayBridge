@@ -1,5 +1,7 @@
 # WayBridge 1.1.0
 
+![WayBridge 1.1.0 Release](https://raw.githubusercontent.com/iruixos/WayBridge/bb705c202c23da2f38c6da06d04c57e974312626/assets/releases/waybridge-1.1.0.png)
+
 For Minecraft Java Edition 26.4.1 on Paper 26.4.1 with Java 25. Tested on build 88 beta. Install `waybridge-1.1.0.jar` on the server. Players can join with a vanilla client.
 
 ## Travel and signs

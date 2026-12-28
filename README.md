@@ -25,6 +25,8 @@ Name a destination on one sign and put a shortcut to it anywhere else on the ser
 
 [Published downloads](https://github.com/iruixos/WayBridge/releases) · [Installation](#installation-and-updating) · [Your first route](#your-first-route) · [Commands](#commands) · [Release notes](RELEASE-NOTES-1.1.0.md)
 
+<img src="assets/section-divider.svg" alt="" width="100%" />
+
 ## Your first route
 
 1. At the destination, place a sign and fill in its front face using the WarpTarget column below. Leave room nearby for a two-by-two floor and two clear blocks of headroom.
@@ -40,6 +42,8 @@ Name a destination on one sign and put a shortcut to it anywhere else on the ser
 
 The short headers fit hanging signs. Names are unique across the server and ignore case. Use up to 16 letters from A to Z, digits, spaces, underscores or hyphens. WayBridge fills in the owner and status. Targets show their link count. A departure sign shows the destination world, `Private` or `Target missing`. Travel stays on the same Paper server.
 
+<img src="assets/subsection-divider.svg" alt="" width="100%" />
+
 ### Privacy and ownership
 
 **Private controls access.** Anyone can still see target names and coordinates with `/waybridge list`. To change an existing target, run `/waybridge private` or `/waybridge public` and left-click it within 30 seconds.
@@ -54,11 +58,15 @@ A target owner can invite players already known to the server. Write multiword t
 
 Invitations allow travel and the creation of connecting signs, subject to the usual permissions. Revoking access takes effect immediately, even if an unloaded sign still shows its old label. Existing signs remain in place. An invitee owns any Warp sign they create.
 
+<img src="assets/subsection-divider.svg" alt="" width="100%" />
+
 ### Removing or replacing a sign
 
 Break the sign itself first. Its creator or an administrator can remove it. A target owner can also remove a Warp currently linked to their target. WayBridge protects both faces against edits, including edits by the owner. Supports, both halves of a supporting bed and their floors are protected against direct breaks. Pistons and explosions also respect protected blocks. TNT and straw beds cannot serve as supports. A falling block can still take a sign with it.
 
 When a target disappears, its departure signs keep the original identity and reserve the name for that owner. To reconnect one, the same owner must first replace the target. Run `/waybridge relink` and left-click the disconnected Warp within 30 seconds. The Warp owner, target owner or an administrator can relink with appropriate access and build permission. Reusing a name under a different owner never transfers existing links.
+
+<img src="assets/section-divider.svg" alt="" width="100%" />
 
 ## Installation and updating
 
@@ -69,11 +77,15 @@ When a target disappears, its departure signs keep the original identity and res
 
 A new installation creates its settings and SQLite database on startup. An unreadable configuration or inconsistent target access record stops activation. Preserve the files and check the console before restarting. To revert a world upgrade, restore the matching worlds, data, JARs and server from the same stopped-server backup.
 
+<img src="assets/subsection-divider.svg" alt="" width="100%" />
+
 ### Safe arrival
 
 WayBridge searches near the sign, including below elevated targets. It checks a two-by-two standing area, collision shapes, liquids, contact hazards, player width at the world border and headroom. Nether targets and arrivals at or above Y 128 are blocked for everyone. Older targets there remain available for inspection.
 
 The plugin can upgrade already-saved chunks from 26.3 when Paper reports them as `OUTDATED`. It skips missing or partially generated chunks. If the route changes, access is revoked, terrain is unavailable or no safe landing remains, travel stops. The default cooldown is three seconds after a successful trip.
+
+<img src="assets/section-divider.svg" alt="" width="100%" />
 
 ## Commands
 
@@ -88,6 +100,8 @@ The plugin can upgrade already-saved chunks from 26.3 when Paper reports them as
 | `/waybridge invites <target>` | List invitations for a target you manage. |
 | `/waybridge relink` | Select a disconnected departure sign. |
 
+<img src="assets/subsection-divider.svg" alt="" width="100%" />
+
 ### Administrator commands
 
 | Command | Action |
@@ -101,6 +115,8 @@ The plugin can upgrade already-saved chunks from 26.3 when Paper reports them as
 | `/waybridge migrate rollback` | Review eligible migration backups for rollback. |
 | `/waybridge migrate recover <backup-id>` | Retry an interrupted import or rollback after resolving the conflict. |
 
+<img src="assets/subsection-divider.svg" alt="" width="100%" />
+
 ### Permissions
 
 | Permission | Default | Allows |
@@ -109,6 +125,8 @@ The plugin can upgrade already-saved chunks from 26.3 when Paper reports them as
 | `waybridge.create.warp` | Everyone | Register departure signs for accessible targets |
 | `waybridge.use` | Everyone | Travel through Warp signs |
 | `waybridge.admin` | Operators | Manage routes and invitations, override private access, run administrator commands |
+
+<img src="assets/section-divider.svg" alt="" width="100%" />
 
 ## Configuration
 
@@ -125,6 +143,8 @@ Edit [config.yml](src/main/resources/config.yml) in the server’s `plugins/WayB
 | `performance` | 1 chunk page and 4 sign refreshes per tick | Control background work. The default pending sign limit is 4,096. |
 | `performance.diagnostics` | `false` | Restart to change logging. Writes 60-second totals to `logs/WayBridge/diagnostics-0.log` with three rotating 2 MiB files. |
 
+<img src="assets/subsection-divider.svg" alt="" width="100%" />
+
 ### Repair and recovery
 
 Back up worlds and plugin data before cleanup or migration. Direct world edits by another plugin can bypass normal block events.
@@ -135,6 +155,8 @@ Back up worlds and plugin data before cleanup or migration. Direct world edits b
 
 When WayBridge witnesses environmental damage, it verifies the sign before removing a registration. If the chunk unloads, verification can resume on its next load. A restart clears in-memory checks. A missing sign first noticed during a routine refresh is logged for review.
 
+<img src="assets/subsection-divider.svg" alt="" width="100%" />
+
 ### Migrating from SignWarpX
 
 1. Make a separate backup. Disable SignWarpX before applying changes and keep its database in place. Check `migration.signwarpx-database`, normally `plugins/SignWarpX/database/data.db`. WayBridge opens the source read-only.
@@ -143,6 +165,8 @@ When WayBridge witnesses environmental damage, it verifies the sign before remov
 4. Apply the reviewed conversion. WayBridge checks the source and both sign faces again and stores backups and a journal under `plugins/WayBridge/migration-backups/`. If a conflict pauses recovery, preserve the journal, resolve the reported conflict, then use `/waybridge migrate recover <backup-id>`.
 
 A restart can resume a journalled import or confirmed rollback. Use `/waybridge migrate rollback` to review eligible sessions. The final confirmation expires in two minutes. Later edits, changed invitations or new links can prevent rollback. Older sessions with incomplete records may require a manual restore.
+
+<img src="assets/section-divider.svg" alt="" width="100%" />
 
 ## Integrations
 
@@ -156,6 +180,8 @@ Call the following methods on the enabled plugin instance on the primary server 
 | `isRegisteredSignOrSupport(Block)` | A registration or its protected physical support |
 | `hasRegisteredSigns(World, BoundingBox)` | A volume that intersects a registration with a one-block margin |
 | `hasProtectedBlocks(World, BoundingBox)` | The same placement check for structure integrations |
+
+<img src="assets/section-divider.svg" alt="" width="100%" />
 
 ## Build and verify
 

@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="72" viewBox="0 0 1600 72">
+  <title>WayBridge — warp sign and light trail</title>
+  <defs>
+    <linearGradient id="route">
+      <stop stop-color="#00a899" stop-opacity="0"/>
+      <stop offset=".3" stop-color="#008ba4" stop-opacity=".75"/>
+      <stop offset=".46" stop-color="#00d2cd"/>
+      <stop offset=".54" stop-color="#ce43f0"/>
+      <stop offset=".7" stop-color="#a45bda" stop-opacity=".78"/>
+      <stop offset="1" stop-color="#8844dc" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="arrow">
+      <stop stop-color="#29ffe8"/>
+      <stop offset=".5" stop-color="#edfdff"/>
+      <stop offset="1" stop-color="#ff87ff"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#route)" d="M0 36 502 33H602L628 46H682L719 27H746V32H720L683 51H627L601 39H502ZM1600 36 1098 33H998L972 46H918L881 27H854V32H880L917 51H973L999 39H1098Z"/>
+  <path fill="none" stroke="url(#route)" stroke-width="2.5" d="M260 36H578L610 20H680L708 34H741M1340 36H1022L990 20H920L892 34H859"/>
+  <g fill="#00c3bf">
+    <path d="M633 29H641L648 36 641 43H633L640 36ZM648 29H656L663 36 656 43H648L655 36Z"/>
+    <path d="M587 48H593V54H587ZM713 48H721V56H713ZM697 16H703V22H697Z"/>
+    <path fill="#06788c" d="M541 36 552 25 563 36 552 47Z"/>
+    <path fill="#7effeb" d="M546 36 552 30 558 36 552 42Z"/>
+  </g>
+  <g fill="#ce56ed">
+    <path d="M967 29H959L952 36 959 43H967L960 36ZM952 29H944L937 36 944 43H952L945 36Z"/>
+    <path d="M1007 48H1013V54H1007ZM879 48H887V56H879ZM897 16H903V22H897Z"/>
+    <path fill="#8e44ba" d="M1037 36 1048 25 1059 36 1048 47Z"/>
+    <path fill="#fcb4ff" d="M1042 36 1048 30 1054 36 1048 42Z"/>
+  </g>
+  <g transform="translate(756 4) scale(4)">
+    <path fill="#452334" d="M9 0H13V1H21V2H22V12H21V13H13V16H9V13H1V12H0V2H1V1H9Z"/>
+    <path fill="#975027" d="M1 2H21V12H1ZM10 13H12V16H10Z"/>
+    <path fill="#ce8140" d="M1 2H21V4H1ZM1 6H21V8H1ZM1 9H21V11H1Z"/>
+    <path fill="#f3b55f" d="M1 2H21V3H1ZM10 14H11V16H10Z"/>
+    <path fill="#4d2d25" d="M1 5H21V6H1ZM1 8H21V9H1Z"/>
+    <path fill="#ffe59a" d="M2 3H3V4H2ZM19 3H20V4H19ZM2 10H3V11H2ZM19 10H20V11H19Z"/>
+    <path fill="#251938" d="M7 3H9V5H13V3H15L19 7 15 11H13V9H9V11H7L3 7Z"/>
+    <path fill="url(#arrow)" d="M4 7 7 4H8V6H14V4H15L18 7 15 10H14V8H8V10H7Z"/>
+  </g>
+</svg>
