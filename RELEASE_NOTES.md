@@ -1,8 +1,12 @@
 # WayBridge release history
 
-[Current release · WayBridge 1.1.2](RELEASE-NOTES-1.1.2.md) · [Installation and updating](README.md#installation-and-updating)
+[Current release · WayBridge 1.1.3](RELEASE-NOTES-1.1.3.md) · [Installation and updating](README.md#installation-and-updating)
 
 The following notes describe earlier builds and their original requirements.
+
+## [WayBridge 1.1.2](RELEASE-NOTES-1.1.2.md)
+
+Detached signatures for manual installations and Courier updates.
 
 ## [WayBridge 1.1.1](RELEASE-NOTES-1.1.1.md)
 

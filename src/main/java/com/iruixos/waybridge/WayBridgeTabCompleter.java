@@ -142,6 +142,7 @@ final class WayBridgeTabCompleter implements TabCompleter {
       for (Player profile : Bukkit.getOnlinePlayers()) {
         if (profile.getName() != null
             && !profile.getUniqueId().equals(target.owner())
+            && player.canSee(profile)
             && Bukkit.getOfflinePlayerIfCached(profile.getName()) != null)
           cached.add(profile.getName());
       }

@@ -1,8 +1,9 @@
 package com.iruixos.waybridge;
 
 import com.sk89q.worldedit.bukkit.BukkitAdapter;
-import com.sk89q.worldguard.WorldGuard;
 import com.sk89q.worldguard.bukkit.WorldGuardPlugin;
+import com.sk89q.worldguard.protection.regions.QueryCache;
+import com.sk89q.worldguard.protection.regions.RegionQuery;
 import com.sk89q.worldguard.protection.flags.Flags;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -221,18 +222,24 @@ public final class WayBridge extends JavaPlugin implements Listener {
   }
 
   boolean admin(Player p) {
-    return p.isOp() || p.hasPermission("waybridge.admin");
+    // plugin.yml already provides the operator default. Honour explicit denials.
+    return p.hasPermission("waybridge.admin");
   }
 
   boolean region(Player p, Location l) {
+    if (!BuildAccess.allowed(getServer(), p, l)) return false;
     if (!getConfig().getBoolean("respect-worldguard", true)) return true;
     var protection = getServer().getPluginManager().getPlugin("WorldGuard");
     if (protection == null) return true;
     if (!protection.isEnabled()) return false;
     try {
-      var query = WorldGuard.getInstance().getPlatform().getRegionContainer().createQuery();
+      // A shared query can predate a region change between the sign event and registration.
+      var query = new RegionQuery(new QueryCache());
       var local = WorldGuardPlugin.inst().wrapPlayer(p);
-      return query.testState(BukkitAdapter.adapt(l), local, Flags.BUILD);
+      var position = BukkitAdapter.adapt(l);
+      return query.testState(position, local, Flags.BUILD)
+          && query.testBuild(position, local, Flags.BLOCK_PLACE)
+          && query.testBuild(position, local, Flags.BLOCK_BREAK);
     } catch (RuntimeException | LinkageError e) {
       getLogger().warning("WorldGuard check failed: " + e);
       return false;
@@ -276,6 +283,20 @@ public final class WayBridge extends JavaPlugin implements Listener {
 
   private org.bukkit.plugin.Plugin mamProvider;
   private java.lang.reflect.Method mamMethod;
+
+  // A sign and its supports must remain removable when a grave is claimed or expires.
+  static boolean graveReserved(org.bukkit.plugin.Plugin suite, Block block) {
+    if (suite == null) return false;
+    if (!suite.isEnabled()) return true;
+    try {
+      var check = suite.getClass().getMethod(
+          "hasProtectedDeathChests", World.class, org.bukkit.util.BoundingBox.class);
+      return !Boolean.FALSE.equals(
+          check.invoke(suite, block.getWorld(), org.bukkit.util.BoundingBox.of(block)));
+    } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+      return true;
+    }
+  }
 
   boolean mamProtected(Block block) {
     return mamProtected(block.getWorld(), block.getX(), block.getY(), block.getZ());
@@ -639,8 +660,9 @@ public final class WayBridge extends JavaPlugin implements Listener {
                   || !signText(sign.getSide(org.bukkit.block.sign.Side.FRONT).lines()).equals(lines)
                   || !originalBack.equals(sign.getSide(org.bukkit.block.sign.Side.BACK).lines())
                   || !region(p, b.getLocation())) return;
-              if (mamProtected(b)) {
-                p.sendMessage("§cThis sign intersects protected Mark & Mantle infrastructure.");
+              var suite = getServer().getPluginManager().getPlugin("VanillaPlusSuite");
+              if (mamProtected(b) || graveReserved(suite, b) || supports.protectedSupport(b)) {
+                p.sendMessage("§cThis sign intersects protected infrastructure.");
                 return;
               }
               try {
@@ -663,6 +685,17 @@ public final class WayBridge extends JavaPlugin implements Listener {
                       "WayBridge signs cannot be attached to "
                           + unsafeSupport
                           + ". Place the sign on a permanent block instead.");
+                  return;
+                }
+                if (!SignSupports.mayClaim(
+                    b,
+                    support ->
+                        at(support) == null
+                            && region(p, support.getLocation())
+                            && !mamProtected(support)
+                            && !graveReserved(suite, support)
+                            && !NexoraGates.frameReserved(this, support))) {
+                  p.sendMessage("§cThis sign would lock a protected or unavailable support.");
                   return;
                 }
                 Store.Entry t = store.target(name);

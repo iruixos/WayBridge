@@ -13,6 +13,18 @@ final class NexoraGates implements Predicate<Block> {
   private final Method interior;
   private boolean warned;
 
+  static boolean frameReserved(Plugin plugin, Block block) {
+    Plugin provider = plugin.getServer().getPluginManager().getPlugin("Nexora");
+    if (provider == null) return false;
+    if (!provider.isEnabled()) return true;
+    try {
+      var frame = provider.getClass().getMethod("isGateFrame", Block.class);
+      return !Boolean.FALSE.equals(frame.invoke(provider, block));
+    } catch (ReflectiveOperationException | LinkageError | RuntimeException unavailable) {
+      return true;
+    }
+  }
+
   static Predicate<Block> bind(Plugin plugin) {
     Plugin provider = plugin.getServer().getPluginManager().getPlugin("Nexora");
     if (provider == null || !provider.isEnabled()) return NONE;

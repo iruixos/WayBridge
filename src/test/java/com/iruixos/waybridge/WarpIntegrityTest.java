@@ -18,6 +18,22 @@ public class WarpIntegrityTest {
       new Store.Entry("WARP", "West Gate", owner, world, 9, 62, 20, owner);
 
   @Test
+  public void migrationBackupTreatsPathAsData() throws Exception {
+    var backup = new java.io.File(folder.getRoot(), "server's backup #1.db");
+    try (Store store = new Store(folder.getRoot())) {
+      store.add(target);
+      store.backup(backup);
+      assertTrue(backup.isFile());
+      try (var connection = DriverManager.getConnection("jdbc:sqlite:" + backup.getAbsolutePath());
+          var statement = connection.createStatement();
+          var result = statement.executeQuery("PRAGMA integrity_check")) {
+        assertTrue(result.next());
+        assertEquals("ok", result.getString(1));
+      }
+    }
+  }
+
+  @Test
   public void routeRejectsSourceOrDestinationReplacement() throws Exception {
     try (Store store = new Store(folder.getRoot())) {
       store.add(target);

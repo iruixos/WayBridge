@@ -1,6 +1,7 @@
 package com.iruixos.waybridge;
 
 import java.util.List;
+import java.util.function.Predicate;
 import org.bukkit.Material;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
@@ -92,6 +93,40 @@ final class SignSupports {
     if (primary == null || primary.getType().isAir())
       return new Attachment(null, "a missing support");
     return new Attachment(primary, unsafe(primary.getType()));
+  }
+
+  // Registration protects more than the sign's own coordinate. Check the same
+  // supports a subsequent break would protect, including both sides of a wall hanger.
+  static boolean mayClaim(Block sign, Predicate<Block> allowed) {
+    var data = sign.getBlockData();
+    if (data instanceof WallHangingSign hanging) {
+      boolean found = false;
+      for (BlockFace side : sides(hanging)) {
+        Block support = sign.getRelative(side);
+        if (!loaded(support)) return false;
+        if (!supportsHangingSign(hanging, side, support)) continue;
+        if (!mayClaimSupport(support, allowed)) return false;
+        found = true;
+      }
+      return found;
+    }
+    BlockFace face = supportFace(data);
+    return face != null && mayClaimSupport(sign.getRelative(face), allowed);
+  }
+
+  private static boolean mayClaimSupport(Block support, Predicate<Block> allowed) {
+    if (!loaded(support) || !allowed.test(support)) return false;
+    if (!(support.getBlockData() instanceof Bed bed)) return true;
+    Block other = support.getRelative(
+        bed.getPart() == Bed.Part.FOOT ? bed.getFacing() : bed.getFacing().getOppositeFace());
+    return loaded(other)
+        && other.getBlockData() instanceof Bed otherBed
+        && otherBed.getPart() != bed.getPart()
+        && otherBed.getFacing() == bed.getFacing()
+        && other.getType() == support.getType()
+        && allowed.test(other)
+        && allowed.test(support.getRelative(BlockFace.DOWN))
+        && allowed.test(other.getRelative(BlockFace.DOWN));
   }
 
   private static String unsafe(Material material) {

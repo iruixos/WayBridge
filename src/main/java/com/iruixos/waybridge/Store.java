@@ -611,8 +611,9 @@ final class Store implements AutoCloseable {
   }
 
   void backup(File destination) throws SQLException {
-    try (Statement statement = db.createStatement()) {
-      statement.execute("VACUUM INTO '" + destination.getAbsolutePath().replace("'", "''") + "'");
+    try (var statement = db.prepareStatement("VACUUM INTO ?")) {
+      statement.setString(1, destination.getAbsolutePath());
+      statement.execute();
     }
   }
 

@@ -710,7 +710,7 @@ final class Migration {
         .getLogger()
         .info("Migration scan started for " + queue.total() + " " + type + " chunks.");
     Player online = viewer == null ? null : Bukkit.getPlayer(viewer);
-    if (online != null) {
+    if (online != null && plugin.admin(online)) {
       show(online);
       say(
           online,
@@ -943,7 +943,7 @@ final class Migration {
   /** Restores the owner's progress display after reconnect; does not grant scan control. */
   void onPlayerJoin(Player player) {
     if (!scanning || viewer == null || !viewer.equals(player.getUniqueId())) return;
-    if (!player.isOp() && !player.hasPermission("waybridge.admin")) return;
+    if (!plugin.admin(player)) return;
     UUID id = player.getUniqueId();
     long generation = scanGeneration;
     Bukkit.getScheduler()
@@ -956,7 +956,7 @@ final class Migration {
                   || !scanning
                   || generation != scanGeneration
                   || !id.equals(viewer)) return;
-              if (!online.isOp() && !online.hasPermission("waybridge.admin")) return;
+              if (!plugin.admin(online)) return;
               if (bar == null) show(online);
               else online.showBossBar(bar);
               updateBar();
@@ -1016,6 +1016,11 @@ final class Migration {
 
   private void updateBar() {
     if (bar == null) return;
+    Player online = viewer == null ? null : Bukkit.getPlayer(viewer);
+    if (online == null || !plugin.admin(online)) {
+      hide();
+      return;
+    }
     float progress = queue.total() == 0 ? 1f : Math.min(1f, (float) completed / queue.total());
     bar.progress(progress);
     bar.name(
